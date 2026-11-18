@@ -1,0 +1,232 @@
+{
+  "schema": 1,
+  "tools": [
+    {
+      "id": "image",
+      "live": {
+        "initial_title": "Image Utility",
+        "mode": "tree",
+        "full_bleed": true
+      },
+      "modes": [
+        {
+          "id": "compress",
+          "label": "Compress & Convert",
+          "fields": ["input_files", "format", "quality", "max_size_kb", "strip_exif", "output_dir"],
+          "action": "compress"
+        },
+        {
+          "id": "resize_crop",
+          "label": "Resize & Crop",
+          "fields": ["input_files", "width", "height", "resize_mode", "format", "quality", "output_dir"],
+          "action": "resize_crop"
+        },
+        {
+          "id": "strip_exif",
+          "label": "Strip EXIF",
+          "fields": ["input_files", "auto_orient", "preserve_icc", "overwrite", "output_dir"],
+          "action": "strip_exif"
+        },
+        {
+          "id": "remove_bg",
+          "label": "Remove BG",
+          "fields": ["input_files", "bg_mode", "tolerance", "format", "output_dir"],
+          "action": "remove_bg"
+        }
+      ],
+      "fields": [
+        {
+          "id": "input_files",
+          "kind": "files",
+          "label": "Input Images",
+          "required": true
+        },
+        {
+          "id": "format",
+          "kind": "select",
+          "label": "Output Format",
+          "default": "webp",
+          "options": [
+            { "label": "WebP", "value": "webp" },
+            { "label": "AVIF", "value": "avif" },
+            { "label": "PNG", "value": "png" },
+            { "label": "JPG", "value": "jpg" },
+            { "label": "SVG", "value": "svg" },
+            { "label": "Keep Original", "value": "original" }
+          ]
+        },
+        {
+          "id": "quality",
+          "kind": "text",
+          "label": "Quality (1-100)",
+          "default": "82"
+        },
+        {
+          "id": "max_size_kb",
+          "kind": "text",
+          "label": "Max File Size (KB, 0 = off)",
+          "default": "0"
+        },
+        {
+          "id": "width",
+          "kind": "text",
+          "label": "Width (px)",
+          "default": "1920"
+        },
+        {
+          "id": "height",
+          "kind": "text",
+          "label": "Height (px)",
+          "default": "0"
+        },
+        {
+          "id": "resize_mode",
+          "kind": "select",
+          "label": "Resize Mode",
+          "default": "fit",
+          "options": [
+            { "label": "Fit Within Bounds", "value": "fit" },
+            { "label": "Exact Dimensions", "value": "exact" },
+            { "label": "Percentage (%)", "value": "percent" },
+            { "label": "No Resize", "value": "none" }
+          ]
+        },
+        {
+          "id": "strip_exif",
+          "kind": "toggle",
+          "label": "Strip EXIF Metadata",
+          "default": "true"
+        },
+        {
+          "id": "auto_orient",
+          "kind": "toggle",
+          "label": "Auto-Orient from EXIF",
+          "default": "true"
+        },
+        {
+          "id": "preserve_icc",
+          "kind": "toggle",
+          "label": "Preserve ICC Color Profile",
+          "default": "false"
+        },
+        {
+          "id": "overwrite",
+          "kind": "toggle",
+          "label": "Overwrite Original Files",
+          "default": "false"
+        },
+        {
+          "id": "bg_mode",
+          "kind": "select",
+          "label": "Background Removal Engine",
+          "default": "corner_flood",
+          "options": [
+            { "label": "Solid / Studio (Corner Flood-Fill)", "value": "corner_flood" },
+            { "label": "Paper / White Cleanup", "value": "paper_luminance" },
+            { "label": "AI Subject (U2-Net ONNX)", "value": "ai_subject" }
+          ]
+        },
+        {
+          "id": "tolerance",
+          "kind": "text",
+          "label": "Color Tolerance (1-100)",
+          "default": "24"
+        },
+        {
+          "id": "output_dir",
+          "kind": "directory",
+          "label": "Output Folder",
+          "default": "~/Downloads",
+          "required": true
+        }
+      ],
+      "actions": [
+        {
+          "id": "compress",
+          "label": "Compress & Convert",
+          "inputs": ["input_files", "format", "quality", "max_size_kb", "strip_exif", "output_dir"]
+        },
+        {
+          "id": "resize_crop",
+          "label": "Resize & Crop",
+          "inputs": ["input_files", "width", "height", "resize_mode", "format", "quality", "output_dir"]
+        },
+        {
+          "id": "strip_exif",
+          "label": "Strip EXIF Metadata",
+          "inputs": ["input_files", "auto_orient", "preserve_icc", "overwrite", "output_dir"]
+        },
+        {
+          "id": "remove_bg",
+          "label": "Remove Background",
+          "inputs": ["input_files", "bg_mode", "tolerance", "format", "output_dir"]
+        },
+        {
+          "id": "fetch_ai_model",
+          "label": "Download AI Model",
+          "inputs": ["output_dir"]
+        }
+      ],
+      "helpers": [
+        {
+          "id": "u2net",
+          "name": "U2-Net AI Model",
+          "description": "Optional ONNX model (~4.7 MB) and ONNX Runtime for AI subject background removal.",
+          "install_url": "https://github.com/danielgatis/rembg"
+        }
+      ],
+      "settings": [
+        {
+          "id": "output_dir",
+          "kind": "directory",
+          "label": "Default Output Folder",
+          "description": "Destination folder for processed images.",
+          "default": "~/Downloads",
+          "required": true
+        },
+        {
+          "id": "ai_model_path",
+          "kind": "file",
+          "label": "AI Model Path (.onnx)",
+          "description": "Custom U2-Net ONNX model path. Leave empty to use auto-downloaded u2netp.onnx.",
+          "placeholder": "",
+          "default": "",
+          "action": {
+            "id": "fetch_ai_model",
+            "label": "Download AI Model",
+            "description": "Download u2netp.onnx (~4.7 MB) and ONNX Runtime into plugin data directory."
+          }
+        },
+        {
+          "id": "onnx_runtime_path",
+          "kind": "file",
+          "label": "ONNX Runtime Library Path",
+          "description": "Optional custom path to libonnxruntime (.dylib/.so/.dll). Leave empty to use auto-downloaded runtime.",
+          "placeholder": "",
+          "default": ""
+        },
+        {
+          "id": "default_quality",
+          "kind": "text",
+          "label": "Default Compression Quality (1-100)",
+          "description": "Initial quality slider value when opening Image Utility.",
+          "default": "82"
+        },
+        {
+          "id": "auto_orient",
+          "kind": "toggle",
+          "label": "Auto-Orient from EXIF",
+          "description": "Rotate/flip pixels to match EXIF Orientation before stripping metadata.",
+          "default": "true"
+        },
+        {
+          "id": "preserve_icc",
+          "kind": "toggle",
+          "label": "Preserve ICC Color Profile",
+          "description": "Keep embedded sRGB/Display-P3 ICC profile when stripping EXIF metadata.",
+          "default": "false"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,162 @@
+package imgproc
+
+import (
+	"bytes"
+	"context"
+	"image"
+	"image/color"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func createTestPNG(t *testing.T, dir, name string, w, h int) string {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{
+				R: uint8((x * 255) / max(w, 1)),
+				G: uint8((y * 255) / max(h, 1)),
+				B: 140,
+				A: 255,
+			})
+		}
+	}
+	var buf bytes.Buffer
+	if err := EncodeImage(&buf, img, FormatPNG, 85); err != nil {
+		t.Fatalf("encode test png: %v", err)
+	}
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatalf("write test png: %v", err)
+	}
+	return path
+}
+
+func TestCompressAndConvertFormats(t *testing.T) {
+	dir := t.TempDir()
+	inPath := createTestPNG(t, dir, "sample.png", 120, 80)
+	item, err := ProbeFile(inPath)
+	if err != nil {
+		t.Fatalf("ProbeFile: %v", err)
+	}
+	if item.Width != 120 || item.Height != 80 {
+		t.Fatalf("unexpected dimensions %dx%d", item.Width, item.Height)
+	}
+
+	formats := []ImageFormat{FormatWebP, FormatAVIF, FormatJPG, FormatPNG}
+	for _, fmtTarget := range formats {
+		outDir := filepath.Join(dir, string(fmtTarget))
+		summary, err := ProcessBatch(context.Background(), BatchSpec{
+			Mode:         "compress",
+			Items:        []ImageItem{item},
+			TargetFormat: fmtTarget,
+			Quality:      80,
+			OutDir:       outDir,
+		}, nil)
+		if err != nil {
+			t.Fatalf("ProcessBatch(%s): %v", fmtTarget, err)
+		}
+		if summary.Succeeded != 1 || summary.Failed != 0 {
+			t.Fatalf("ProcessBatch(%s) unexpected summary: %+v", fmtTarget, summary)
+		}
+		outItem, err := ProbeFile(summary.Results[0].OutputPath)
+		if err != nil {
+			t.Fatalf("ProbeFile(%s output): %v", fmtTarget, err)
+		}
+		if outItem.Width != 120 || outItem.Height != 80 {
+			t.Fatalf("output(%s) dimensions = %dx%d, want 120x80", fmtTarget, outItem.Width, outItem.Height)
+		}
+	}
+}
+
+func TestSVGRasterizeAndMinify(t *testing.T) {
+	dir := t.TempDir()
+	svgPath := filepath.Join(dir, "icon.svg")
+	svgSrc := `<?xml version="1.0" encoding="UTF-8"?>
+<!-- comment to strip -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <rect x="4" y="4" width="56" height="56" fill="#6B8064"/>
+</svg>`
+	if err := os.WriteFile(svgPath, []byte(svgSrc), 0o644); err != nil {
+		t.Fatalf("write svg: %v", err)
+	}
+	item, err := ProbeFile(svgPath)
+	if err != nil {
+		t.Fatalf("ProbeFile(svg): %v", err)
+	}
+
+	// Rasterize SVG -> PNG
+	outDir := filepath.Join(dir, "out-png")
+	summary, err := ProcessBatch(context.Background(), BatchSpec{
+		Mode:         "compress",
+		Items:        []ImageItem{item},
+		TargetFormat: FormatPNG,
+		Resize:       ResizeSpec{Mode: ResizeExact, Width: 128, Height: 128},
+		OutDir:       outDir,
+	}, nil)
+	if err != nil {
+		t.Fatalf("SVG->PNG: %v", err)
+	}
+	if summary.Succeeded != 1 {
+		t.Fatalf("expected 1 succeeded, got %+v", summary)
+	}
+	outPNG, err := ProbeFile(summary.Results[0].OutputPath)
+	if err != nil {
+		t.Fatalf("ProbeFile(out png): %v", err)
+	}
+	if outPNG.Width != 128 || outPNG.Height != 128 {
+		t.Fatalf("SVG->PNG dims = %dx%d, want 128x128", outPNG.Width, outPNG.Height)
+	}
+
+	// Minify SVG -> SVG
+	minDir := filepath.Join(dir, "out-svg")
+	minSum, err := ProcessBatch(context.Background(), BatchSpec{
+		Mode:         "compress",
+		Items:        []ImageItem{item},
+		TargetFormat: FormatSVG,
+		OutDir:       minDir,
+	}, nil)
+	if err != nil {
+		t.Fatalf("SVG->SVG: %v", err)
+	}
+	minBytes, err := os.ReadFile(minSum.Results[0].OutputPath)
+	if err != nil {
+		t.Fatalf("read minified svg: %v", err)
+	}
+	if strings.Contains(string(minBytes), "comment to strip") {
+		t.Fatalf("expected SVG comment to be stripped, got: %s", string(minBytes))
+	}
+}
+
+func TestTargetMaxBytesAndCropResize(t *testing.T) {
+	dir := t.TempDir()
+	inPath := createTestPNG(t, dir, "large.png", 640, 480)
+	item, err := ProbeFile(inPath)
+	if err != nil {
+		t.Fatalf("ProbeFile: %v", err)
+	}
+	item.Crop = CropRect{X: 0.25, Y: 0.25, W: 0.5, H: 0.5}
+
+	outDir := filepath.Join(dir, "target")
+	summary, err := ProcessBatch(context.Background(), BatchSpec{
+		Mode:           "resize_crop",
+		Items:          []ImageItem{item},
+		TargetFormat:   FormatJPG,
+		Quality:        90,
+		TargetMaxBytes: 10 * 1024, // 10 KB
+		AutoDownscale:  true,
+		OutDir:         outDir,
+	}, nil)
+	if err != nil {
+		t.Fatalf("ProcessBatch target bytes: %v", err)
+	}
+	if summary.Succeeded != 1 {
+		t.Fatalf("expected 1 succeeded, got %+v", summary)
+	}
+	if summary.Results[0].OutputBytes > 10*1024 {
+		t.Fatalf("output size %d exceeds 10KB target", summary.Results[0].OutputBytes)
+	}
+}
