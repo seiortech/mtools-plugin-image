@@ -8,8 +8,8 @@ require (
 	github.com/disintegration/imaging v1.6.2
 	github.com/gen2brain/avif v0.6.0
 	github.com/gen2brain/webp v0.6.4
-	github.com/seiortech/mtools-sdk v0.2.0
-	github.com/seiortech/mtools-sdk/ui v0.2.0
+	github.com/seiortech/mtools-sdk v0.2.3
+	github.com/seiortech/mtools-sdk/ui v0.2.2
 	github.com/srwiley/oksvg v0.0.0-20221011165216-be6e8873101c
 	github.com/srwiley/rasterx v0.0.0-20220730225603-2ab79fcdd4ef
 	github.com/tdewolff/minify/v2 v2.24.25

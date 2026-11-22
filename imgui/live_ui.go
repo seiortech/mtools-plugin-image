@@ -1882,7 +1882,14 @@ func (u *LiveUI) buildBatchSpecLocked() imgproc.BatchSpec {
 }
 
 func (u *LiveUI) runDownloadAIModel(session *pluginapi.UISession) {
-	modelPath, err := imgproc.FetchAIModelAndRuntime(context.Background(), u.dataDir, imgproc.ModelFetcherConfig{}, func(done, total float64, stage string) {
+	targetRoot := ""
+	if session != nil {
+		targetRoot = session.SharedToolsDir()
+	}
+	if targetRoot == "" {
+		targetRoot = u.dataDir
+	}
+	modelPath, err := imgproc.FetchAIModelAndRuntime(context.Background(), targetRoot, imgproc.ModelFetcherConfig{}, func(done, total float64, stage string) {
 		u.mu.Lock()
 		u.progressDone = int(done)
 		u.progressTotal = max(int(total), 1)

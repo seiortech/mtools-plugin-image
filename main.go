@@ -73,7 +73,11 @@ func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit 
 			Unit:    "%",
 			Message: "Downloading U2-Net ONNX model & runtime...",
 		})
-		modelPath, err := imgproc.FetchAIModelAndRuntime(ctx, s.dataDir, imgproc.ModelFetcherConfig{}, func(done, total float64, stage string) {
+		targetRoot := params.SharedToolsDir()
+		if targetRoot == "" {
+			targetRoot = s.dataDir
+		}
+		modelPath, err := imgproc.FetchAIModelAndRuntime(ctx, targetRoot, imgproc.ModelFetcherConfig{}, func(done, total float64, stage string) {
 			pct := 50.0
 			if total > 0 {
 				pct = done / total * 100

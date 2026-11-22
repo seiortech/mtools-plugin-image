@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/amikos-tech/pure-onnx/ort"
+	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
 const (
@@ -29,17 +30,31 @@ type ModelFetcherConfig struct {
 }
 
 // ResolveAIModelPaths locates the U2-Net ONNX model and ONNX Runtime shared library.
+// It checks explicit overrides first, then the host's shared tools directory
+// (<shared_tools_dir>/models), then <dataDir>/models.
 // Returns ErrMissingAIModel if either is not present on disk.
 func ResolveAIModelPaths(dataDir, customModel, customRuntime string) (modelPath string, runtimePath string, err error) {
+	sharedDir := pluginapi.NewSharedTools(nil).SharedToolsDir()
+	searchRoots := make([]string, 0, 2)
+	if sharedDir != "" {
+		searchRoots = append(searchRoots, sharedDir)
+	}
+	if dataDir != "" && dataDir != sharedDir {
+		searchRoots = append(searchRoots, dataDir)
+	}
+
 	if customModel != "" {
 		if st, err := os.Stat(customModel); err == nil && st.Mode().IsRegular() && st.Size() > 0 {
 			modelPath = customModel
 		}
 	}
-	if modelPath == "" && dataDir != "" {
-		cand := filepath.Join(dataDir, "models", "u2netp.onnx")
-		if st, err := os.Stat(cand); err == nil && st.Mode().IsRegular() && st.Size() > 0 {
-			modelPath = cand
+	if modelPath == "" {
+		for _, root := range searchRoots {
+			cand := filepath.Join(root, "models", "u2netp.onnx")
+			if st, err := os.Stat(cand); err == nil && st.Mode().IsRegular() && st.Size() > 0 {
+				modelPath = cand
+				break
+			}
 		}
 	}
 	if modelPath == "" {
@@ -51,13 +66,16 @@ func ResolveAIModelPaths(dataDir, customModel, customRuntime string) (modelPath 
 			runtimePath = customRuntime
 		}
 	}
-	if runtimePath == "" && dataDir != "" {
-		cacheDir := filepath.Join(dataDir, "models")
-		if libPath, err := ort.EnsureOnnxRuntimeSharedLibrary(
-			ort.WithBootstrapCacheDir(cacheDir),
-			ort.WithBootstrapDisableDownload(true),
-		); err == nil && libPath != "" {
-			runtimePath = libPath
+	if runtimePath == "" {
+		for _, root := range searchRoots {
+			cacheDir := filepath.Join(root, "models")
+			if libPath, err := ort.EnsureOnnxRuntimeSharedLibrary(
+				ort.WithBootstrapCacheDir(cacheDir),
+				ort.WithBootstrapDisableDownload(true),
+			); err == nil && libPath != "" {
+				runtimePath = libPath
+				break
+			}
 		}
 	}
 	if runtimePath == "" {
