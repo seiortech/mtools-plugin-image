@@ -107,7 +107,7 @@
           "id": "preserve_icc",
           "kind": "toggle",
           "label": "Preserve ICC Color Profile",
-          "default": "false"
+          "default": "true"
         },
         {
           "id": "overwrite",
@@ -165,6 +165,11 @@
           "id": "fetch_ai_model",
           "label": "Download AI Model",
           "inputs": ["output_dir"]
+        },
+        {
+          "id": "fetch_onnxruntime_lib",
+          "label": "Download ONNX Runtime",
+          "inputs": ["output_dir"]
         }
       ],
       "helpers": [
@@ -189,12 +194,12 @@
           "kind": "file",
           "label": "AI Model Path (.onnx)",
           "description": "Custom U2-Net ONNX model path. Leave empty to use auto-downloaded u2netp.onnx.",
-          "placeholder": "",
+          "placeholder": "u2netp.onnx",
           "default": "",
           "action": {
             "id": "fetch_ai_model",
             "label": "Download AI Model",
-            "description": "Download u2netp.onnx (~4.7 MB) and ONNX Runtime into plugin data directory."
+            "description": "Download u2netp.onnx (~4.7 MB) into Shared Tools (or a chosen folder)."
           }
         },
         {
@@ -203,7 +208,12 @@
           "label": "ONNX Runtime Library Path",
           "description": "Optional custom path to libonnxruntime (.dylib/.so/.dll). Leave empty to use auto-downloaded runtime.",
           "placeholder": "",
-          "default": ""
+          "default": "",
+          "action": {
+            "id": "fetch_onnxruntime_lib",
+            "label": "Download ONNX Runtime",
+            "description": "Download the ONNX Runtime shared library for this platform into Shared Tools (or a chosen folder)."
+          }
         },
         {
           "id": "default_quality",
@@ -224,7 +234,7 @@
           "kind": "toggle",
           "label": "Preserve ICC Color Profile",
           "description": "Keep embedded sRGB/Display-P3 ICC profile when stripping EXIF metadata.",
-          "default": "false"
+          "default": "true"
         }
       ]
     }

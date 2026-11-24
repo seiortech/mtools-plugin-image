@@ -3,13 +3,41 @@ package imgui
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/seiortech/mtools-plugin-image/internal/imgproc"
 	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
 var imageExtensions = []string{"png", "jpg", "jpeg", "webp", "avif", "svg"}
+
+func safeUIText(s string, maxBytes int) string {
+	if maxBytes <= 0 || s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(s), maxBytes))
+	for _, r := range s {
+		if r == '\r' || r == '\n' || r == '\t' {
+			r = ' '
+		} else if r < 0x20 || r == 0x7f || r == utf8.RuneError {
+			continue
+		}
+		if b.Len()+utf8.RuneLen(r) > maxBytes {
+			// Trim back to leave room for "..." (3 bytes) if needed.
+			out := b.String()
+			for len(out)+3 > maxBytes && len(out) > 0 {
+				_, sz := utf8.DecodeLastRuneInString(out)
+				out = out[:len(out)-sz]
+			}
+			return out + "..."
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
 
 func liveNode(id, kind string, props any, children ...pluginapi.UINode) pluginapi.UINode {
 	var rawMap map[string]json.RawMessage
@@ -98,9 +126,10 @@ func (u *LiveUI) buildTopBarLocked() pluginapi.UINode {
 	var rightControls []pluginapi.UINode
 	rightControls = append(rightControls,
 		liveNode("btn.add_images", pluginapi.UINodeButton, pluginapi.UIButtonProps{
-			Label:   u.t("action.add_images"),
-			Variant: "secondary",
-			Icon:    "image",
+			Label:    u.t("action.add_images"),
+			Variant:  "secondary",
+			Icon:     "image",
+			Disabled: u.running,
 			PickFile: &pluginapi.UIFilePickerProps{
 				Label:      u.t("action.add_images"),
 				Mode:       "open",
@@ -115,7 +144,7 @@ func (u *LiveUI) buildTopBarLocked() pluginapi.UINode {
 				Label:       u.t("action.reveal"),
 				Variant:     "ghost",
 				ShellAction: "reveal",
-				ShellPath:   u.lastOutPath,
+				ShellPath:   safeUIText(u.lastOutPath, 1024),
 			}),
 		)
 	}
@@ -248,7 +277,7 @@ func (u *LiveUI) buildPreviewPaneLocked() pluginapi.UINode {
 	// Left Card: AFTER (Output Preview)
 	var afterOps []pluginapi.UICanvasOp
 	if u.afterTransparent {
-		afterOps = append(afterOps, buildCheckerOps(float64(aw), float64(ah))...)
+		afterOps = append(afterOps, u.buildCheckerOps(float64(aw), float64(ah))...)
 	}
 	if u.afterPreview != "" {
 		afterOps = append(afterOps, pluginapi.UICanvasOp{
@@ -421,7 +450,7 @@ func (u *LiveUI) buildPreviewPaneLocked() pluginapi.UINode {
 				Disabled: u.selectedIdx <= 0,
 			}),
 			liveNode("preview.filename", pluginapi.UINodeText, pluginapi.UITextProps{
-				Text:        fmt.Sprintf("%s (%d / %d)", item.Name, u.selectedIdx+1, len(u.items)),
+				Text:        safeUIText(fmt.Sprintf("%s (%d / %d)", item.Name, u.selectedIdx+1, len(u.items)), 256),
 				FontSize:    12,
 				FontWeight:  600,
 				TabularNums: true,
@@ -439,7 +468,7 @@ func (u *LiveUI) buildPreviewPaneLocked() pluginapi.UINode {
 	} else {
 		navChildren = append(navChildren,
 			liveNode("preview.filename", pluginapi.UINodeText, pluginapi.UITextProps{
-				Text:       u.previewMetaLineLocked(),
+				Text:       safeUIText(u.previewMetaLineLocked(), 256),
 				Variant:    "muted",
 				FontSize:   12,
 				SingleLine: true,
@@ -689,7 +718,7 @@ func (u *LiveUI) buildFullscreenDialogLocked() pluginapi.UINode {
 
 	return liveNode("fullscreen.dialog", pluginapi.UINodeDialog, pluginapi.UIDialogProps{
 		Title:       u.t("preview.fs_title"),
-		Subtitle:    u.previewMetaLineLocked(),
+		Subtitle:    safeUIText(u.previewMetaLineLocked(), 256),
 		Open:        true,
 		Width:       4096,
 		MaxWidth:    4096,
@@ -704,7 +733,7 @@ func (u *LiveUI) buildFullscreenAfterCardLocked() pluginapi.UINode {
 	ah := max(int(u.fsAfterH), 160)
 	var afterOps []pluginapi.UICanvasOp
 	if u.afterTransparent {
-		afterOps = append(afterOps, buildCheckerOps(float64(aw), float64(ah))...)
+		afterOps = append(afterOps, u.buildCheckerOps(float64(aw), float64(ah))...)
 	}
 	if u.afterPreview != "" {
 		afterOps = append(afterOps, pluginapi.UICanvasOp{
@@ -854,20 +883,22 @@ func (u *LiveUI) buildRightSidebarLocked() pluginapi.UINode {
 
 	var sections []pluginapi.UINode
 
-	if u.running || u.downloadingAI {
+	if u.running || u.downloadingAI || u.probing {
+		total := float64(max(u.progressTotal, 1))
+		done := min(max(float64(u.progressDone), 0), total)
 		sections = append(sections,
 			liveNode("job.progress", pluginapi.UINodeProgress, pluginapi.UIProgressProps{
-				Done:  float64(u.progressDone),
-				Total: float64(max(u.progressTotal, 1)),
-				Label: u.progressMsg,
+				Done:  done,
+				Total: total,
+				Label: safeUIText(u.progressMsg, 256),
 			}),
 		)
 	}
 	if u.statusMsg != "" {
-		sections = append(sections, statusBox("job.status", "success", u.t("status.done", u.statusMsg)))
+		sections = append(sections, statusBox("job.status", "success", safeUIText(u.t("status.done", u.statusMsg), 4096)))
 	}
 	if u.errorMsg != "" {
-		sections = append(sections, statusBox("job.error", "danger", u.t("status.error", u.errorMsg)))
+		sections = append(sections, statusBox("job.error", "danger", safeUIText(u.t("status.error", u.errorMsg), 4096)))
 	}
 
 	// 1. Image Queue List in Right Sidebar
@@ -896,7 +927,7 @@ func (u *LiveUI) buildRightSidebarLocked() pluginapi.UINode {
 		}),
 		liveNode("input.outdir", pluginapi.UINodeDirPicker, pluginapi.UIDirPickerProps{
 			Label:    u.t("output.choose"),
-			Value:    u.outDir,
+			Value:    safeUIText(u.outDir, 1024),
 			Disabled: u.overwrite && u.activeTab == "strip_exif",
 		}),
 	)
@@ -963,7 +994,9 @@ func (u *LiveUI) buildQueueSectionLocked() []pluginapi.UINode {
 		TabularNums: true,
 	}))
 
-	for i, it := range u.items {
+	start, end := u.visibleQueueRangeLocked()
+	for i := start; i < end; i++ {
+		it := u.items[i]
 		id := fmt.Sprintf("queue.row.%d", i)
 		selected := i == u.selectedIdx
 		rowSurface := "ground"
@@ -976,7 +1009,7 @@ func (u *LiveUI) buildQueueSectionLocked() []pluginapi.UINode {
 		}
 
 		var rowChildren []pluginapi.UINode
-		if thumbName := u.thumbAssets[it.Path]; thumbName != "" {
+		if thumbName, ok := u.thumbAssets.Get(it.Path); ok && thumbName != "" {
 			rowChildren = append(rowChildren, liveNode(id+".thumb", pluginapi.UINodeImage, pluginapi.UIImageProps{
 				Src:    "asset:" + thumbName,
 				Fit:    "contain",
@@ -995,7 +1028,7 @@ func (u *LiveUI) buildQueueSectionLocked() []pluginapi.UINode {
 		if it.Meta.HasPrivacyRisk() {
 			badge = u.t("queue.privacy_risk")
 		}
-		metaTip := fmt.Sprintf("%dx%d • %s • %s", it.Width, it.Height, humanBytes(it.SizeBytes), badge)
+		metaTip := safeUIText(fmt.Sprintf("%dx%d • %s • %s", it.Width, it.Height, humanBytes(it.SizeBytes), badge), 256)
 
 		btnVariant := "ghost"
 		if selected {
@@ -1003,7 +1036,7 @@ func (u *LiveUI) buildQueueSectionLocked() []pluginapi.UINode {
 		}
 		rowChildren = append(rowChildren,
 			liveNode(fmt.Sprintf("queue.select.%d", i), pluginapi.UINodeButton, pluginapi.UIButtonProps{
-				Label:    it.Name,
+				Label:    safeUIText(it.Name, 120),
 				Variant:  btnVariant,
 				Selected: selected,
 				Grow:     true,
@@ -1027,6 +1060,39 @@ func (u *LiveUI) buildQueueSectionLocked() []pluginapi.UINode {
 			BorderSize:  borderSize,
 			BorderToken: borderToken,
 		}, rowChildren...))
+	}
+
+	if len(u.items) > queuePageSize {
+		totalPages := (len(u.items) + queuePageSize - 1) / queuePageSize
+		curPage := start/queuePageSize + 1
+		nodes = append(nodes, liveNode("queue.pager", pluginapi.UINodeRow, pluginapi.UIContainerProps{
+			Justify: "between",
+			Align:   "center",
+			Gap:     6,
+		},
+			liveNode("btn.queue_prev_page", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+				Icon:     "chevron-left",
+				IconOnly: true,
+				Variant:  "secondary",
+				Width:    28,
+				Height:   28,
+				Disabled: curPage <= 1,
+			}),
+			liveNode("queue.page_lbl", pluginapi.UINodeText, pluginapi.UITextProps{
+				Text:        fmt.Sprintf("Page %d / %d", curPage, totalPages),
+				FontSize:    11,
+				Variant:     "muted",
+				TabularNums: true,
+			}),
+			liveNode("btn.queue_next_page", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+				Icon:     "chevron-right",
+				IconOnly: true,
+				Variant:  "secondary",
+				Width:    28,
+				Height:   28,
+				Disabled: curPage >= totalPages,
+			}),
+		))
 	}
 
 	return nodes
@@ -1194,26 +1260,44 @@ func (u *LiveUI) buildRemoveBGControlsLocked() []pluginapi.UINode {
 	}
 
 	if u.bgMode == imgproc.BGRemoveAISubject {
-		_, _, err := imgproc.ResolveAIModelPaths(u.dataDir, u.customModelPath, u.customRTPath)
-		if err != nil {
+		if !u.aiModelReady {
+			descKey := "bg.ai_missing_desc"
+			switch {
+			case u.aiModelFound && !u.aiRuntimeFound:
+				descKey = "bg.ai_missing_runtime_desc"
+			case !u.aiModelFound && u.aiRuntimeFound:
+				descKey = "bg.ai_missing_model_desc"
+			}
+			actionNodes := []pluginapi.UINode{
+				liveNode("btn.ai_download", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+					Label:    u.t("bg.ai_download"),
+					Variant:  "primary",
+					Disabled: u.downloadingAI,
+				}),
+				liveNode("btn.ai_locate", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+					Label:   u.t("bg.ai_locate"),
+					Variant: "secondary",
+					PickFile: &pluginapi.UIFilePickerProps{
+						Label:      u.t("bg.ai_locate"),
+						Mode:       "open",
+						Extensions: []string{"onnx"},
+					},
+				}),
+			}
+			if !u.aiRuntimeFound {
+				actionNodes = append(actionNodes, liveNode("btn.ai_locate_runtime", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+					Label:   u.t("bg.ai_locate_runtime"),
+					Variant: "secondary",
+					PickFile: &pluginapi.UIFilePickerProps{
+						Label:      u.t("bg.ai_locate_runtime"),
+						Mode:       "open",
+						Extensions: []string{"dylib", "so", "dll"},
+					},
+				}))
+			}
 			nodes = append(nodes,
-				statusBox("bg.ai_banner", "accent", u.t("bg.ai_missing_title")+": "+u.t("bg.ai_missing_desc")),
-				liveNode("bg.ai_actions", pluginapi.UINodeRow, pluginapi.UIContainerProps{Gap: 8, Wrap: true},
-					liveNode("btn.ai_download", pluginapi.UINodeButton, pluginapi.UIButtonProps{
-						Label:    u.t("bg.ai_download"),
-						Variant:  "primary",
-						Disabled: u.downloadingAI,
-					}),
-					liveNode("btn.ai_locate", pluginapi.UINodeButton, pluginapi.UIButtonProps{
-						Label:   u.t("bg.ai_locate"),
-						Variant: "secondary",
-						PickFile: &pluginapi.UIFilePickerProps{
-							Label:      u.t("bg.ai_locate"),
-							Mode:       "open",
-							Extensions: []string{"onnx"},
-						},
-					}),
-				),
+				statusBox("bg.ai_banner", "accent", u.t("bg.ai_missing_title")+": "+u.t(descKey)),
+				liveNode("bg.ai_actions", pluginapi.UINodeRow, pluginapi.UIContainerProps{Gap: 8, Wrap: true}, actionNodes...),
 			)
 		} else {
 			nodes = append(nodes, statusBox("bg.ai_ok", "success", u.t("bg.ai_ready")))
@@ -1288,14 +1372,15 @@ func dividerNode(id string) pluginapi.UINode {
 	})
 }
 
-func buildCheckerOps(w, h float64) []pluginapi.UICanvasOp {
+func (u *LiveUI) buildCheckerOps(w, h float64) []pluginapi.UICanvasOp {
 	ops := []pluginapi.UICanvasOp{
 		{Kind: "rect", X: 0, Y: 0, W: w, H: h, Token: "paper"},
 	}
-	cell := 16.0
-	if max(w, h) > 400 {
-		cell = 24.0
+	if w <= 0 || h <= 0 {
+		return ops
 	}
+	// Keep checkerboard op count bounded (<= ~160 rects/canvas) at all zoom levels.
+	cell := max(16.0, math.Ceil(math.Sqrt((w*h)/240.0)))
 	for y := 0.0; y < h; y += cell {
 		row := int(y / cell)
 		for x := 0.0; x < w; x += cell {
@@ -1310,7 +1395,7 @@ func buildCheckerOps(w, h float64) []pluginapi.UICanvasOp {
 					Token: "ground",
 				})
 			}
-			if len(ops) >= 3800 {
+			if len(ops) >= 200 {
 				return ops
 			}
 		}

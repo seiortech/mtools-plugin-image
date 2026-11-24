@@ -1,11 +1,13 @@
 package imgproc
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
-	"image"
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,9 +15,6 @@ import (
 	"strings"
 
 	"github.com/bep/imagemeta"
-	_ "github.com/gen2brain/avif"
-	_ "github.com/gen2brain/webp"
-	_ "golang.org/x/image/webp"
 )
 
 var (
@@ -24,7 +23,7 @@ var (
 	svgViewBoxRe = regexp.MustCompile(`\bviewBox\s*=\s*["']\s*[-0-9.]+\s+[-0-9.]+\s+([0-9]+(?:\.[0-9]+)?)\s+([0-9]+(?:\.[0-9]+)?)`)
 )
 
-// ProbeFile inspects an image file's format, dimensions, size, and EXIF/XMP/GPS metadata
+// ProbeFile inspects an image file's format, dimensions, size, and EXIF/XMP/GPS/ICC metadata
 // without decoding the full pixel buffer.
 func ProbeFile(path string) (ImageItem, error) {
 	info, err := os.Stat(path)
@@ -49,9 +48,15 @@ func ProbeFile(path string) (ImageItem, error) {
 	}
 
 	if fmtKind == FormatSVG {
+		if info.Size() > MaxSVGFileBytes {
+			return ImageItem{}, ErrImageTooLarge
+		}
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return ImageItem{}, err
+		}
+		if !isValidSVG(data) {
+			return ImageItem{}, fmt.Errorf("%w: invalid SVG markup", ErrUnsupportedFormat)
 		}
 		w, h := parseSVGDimensions(data)
 		item.Width = w
@@ -142,15 +147,111 @@ func ProbeFile(path string) (ImageItem, error) {
 	}
 
 	if item.Width == 0 || item.Height == 0 {
-		if _, err := f.Seek(0, 0); err == nil {
-			if cfg, _, err := image.DecodeConfig(f); err == nil {
+		if _, err := f.Seek(0, io.SeekStart); err == nil {
+			if cfg, err := decodeImageConfig(f, fmtKind); err == nil {
 				item.Width = cfg.Width
 				item.Height = cfg.Height
 			}
 		}
 	}
 
+	if item.Width <= 0 || item.Height <= 0 {
+		return ImageItem{}, fmt.Errorf("%w: unreadable or corrupt image", ErrUnsupportedFormat)
+	}
+
+	item.Meta.HasICC = detectHasICC(f, fmtKind)
 	return item, nil
+}
+
+func detectHasICC(r io.ReadSeeker, fmtKind ImageFormat) bool {
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return false
+	}
+	var hdr [64 * 1024]byte
+	n, err := io.ReadFull(r, hdr[:])
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return false
+	}
+	buf := hdr[:n]
+	switch fmtKind {
+	case FormatJPG:
+		if len(buf) < 4 || buf[0] != 0xff || buf[1] != 0xd8 {
+			return false
+		}
+		i := 2
+		for i < len(buf) {
+			if buf[i] != 0xff {
+				return false
+			}
+			for i < len(buf) && buf[i] == 0xff {
+				i++
+			}
+			if i >= len(buf) {
+				return false
+			}
+			marker := buf[i]
+			i++
+			if marker == 0x00 || (marker >= 0xd0 && marker <= 0xd7) || marker == 0x01 {
+				continue
+			}
+			if marker == 0xd9 || marker == 0xda {
+				return false
+			}
+			if i+2 > len(buf) {
+				return false
+			}
+			segLen := int(binary.BigEndian.Uint16(buf[i : i+2]))
+			if segLen < 2 || i+segLen > len(buf) {
+				return false
+			}
+			if marker == 0xe2 && segLen >= 14 && bytes.HasPrefix(buf[i+2:i+segLen], []byte("ICC_PROFILE\x00")) {
+				return true
+			}
+			i += segLen
+		}
+	case FormatPNG:
+		if len(buf) < len(pngMagic) || !bytes.Equal(buf[:len(pngMagic)], pngMagic) {
+			return false
+		}
+		i := len(pngMagic)
+		for i+12 <= len(buf) {
+			chunkLen := uint64(binary.BigEndian.Uint32(buf[i : i+4]))
+			chunkType := string(buf[i+4 : i+8])
+			if chunkType == "iCCP" {
+				return true
+			}
+			if chunkType == "IDAT" || chunkType == "IEND" {
+				return false
+			}
+			if chunkLen > uint64(len(buf)-i-12) {
+				return false
+			}
+			i += 12 + int(chunkLen)
+		}
+	case FormatWebP:
+		if len(buf) < 12 || string(buf[0:4]) != "RIFF" || string(buf[8:12]) != "WEBP" {
+			return false
+		}
+		i := 12
+		for i+8 <= len(buf) {
+			fourCC := string(buf[i : i+4])
+			chunkSize := uint64(binary.LittleEndian.Uint32(buf[i+4 : i+8]))
+			padded := chunkSize + (chunkSize & 1)
+			if fourCC == "ICCP" {
+				return true
+			}
+			if fourCC == "VP8X" && chunkSize >= 10 && i+9 <= len(buf) {
+				if buf[i+8]&0x20 != 0 {
+					return true
+				}
+			}
+			if padded > uint64(len(buf)-i-8) {
+				return false
+			}
+			i += 8 + int(padded)
+		}
+	}
+	return false
 }
 
 func toImagemetaFormat(f ImageFormat) (imagemeta.ImageFormat, bool) {

@@ -4,8 +4,37 @@ import (
 	"context"
 	"image"
 	"image/color"
+	"image/draw"
 	"math"
 )
+
+func imageToNRGBACopy(src image.Image) *image.NRGBA {
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+	if w <= 0 || h <= 0 {
+		return dst
+	}
+	if n, ok := src.(*image.NRGBA); ok {
+		if n.Stride == dst.Stride && b.Min == n.Rect.Min && b.Max == n.Rect.Max {
+			copy(dst.Pix, n.Pix)
+			return dst
+		}
+		rowBytes := w * 4
+		for y := 0; y < h; y++ {
+			srcOff := (b.Min.Y+y-n.Rect.Min.Y)*n.Stride + (b.Min.X-n.Rect.Min.X)*4
+			dstOff := y * dst.Stride
+			copy(dst.Pix[dstOff:dstOff+rowBytes], n.Pix[srcOff:srcOff+rowBytes])
+		}
+		return dst
+	}
+	draw.Draw(dst, dst.Bounds(), src, b.Min, draw.Src)
+	return dst
+}
+
+type floodSpan struct {
+	y, x0, x1 int32
+}
 
 // RemoveBackgroundPureGo removes solid, studio, chroma-key, or white paper
 // backgrounds without external models or network access.
@@ -30,7 +59,7 @@ func RemoveBackgroundPureGo(ctx context.Context, src image.Image, spec BGRemoveS
 	maxDist := float64(tol) * 2.2
 	feather := float64(max(0, spec.Feather)) * 2.5
 
-	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+	dst := imageToNRGBACopy(src)
 
 	switch spec.Mode {
 	case BGRemovePaperLuminance:
@@ -41,131 +70,189 @@ func RemoveBackgroundPureGo(ctx context.Context, src image.Image, spec BGRemoveS
 		if thresh > 0.96 {
 			thresh = 0.96
 		}
+		var alphaLUT [1025]uint8
+		for i := 0; i <= 1024; i++ {
+			lum := float64(i) / 1024.0
+			if lum >= thresh {
+				alphaLUT[i] = 0
+				continue
+			}
+			a := math.Pow((thresh-lum)/thresh, 0.7)
+			if a > 1 {
+				a = 1
+			}
+			alphaLUT[i] = uint8(math.Round(a * 255.0))
+		}
 		for y := 0; y < h; y++ {
 			if y&63 == 0 && ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
+			rowOff := y * dst.Stride
 			for x := 0; x < w; x++ {
-				r, g, bl, a := src.At(b.Min.X+x, b.Min.Y+y).RGBA()
+				off := rowOff + x*4
+				a := dst.Pix[off+3]
 				if a == 0 {
 					continue
 				}
-				rf := float64(r) / float64(a)
-				gf := float64(g) / float64(a)
-				bf := float64(bl) / float64(a)
-				lum := 0.299*rf + 0.587*gf + 0.114*bf
-				if lum >= thresh {
-					continue
+				r, g, bl := int(dst.Pix[off]), int(dst.Pix[off+1]), int(dst.Pix[off+2])
+				lumIdx := (306*r + 601*g + 117*bl) >> 8
+				if lumIdx > 1024 {
+					lumIdx = 1024
 				}
-				alpha := math.Pow((thresh-lum)/thresh, 0.7)
-				if alpha > 1 {
-					alpha = 1
+				scale := alphaLUT[lumIdx]
+				if scale == 0 {
+					dst.Pix[off] = 0
+					dst.Pix[off+1] = 0
+					dst.Pix[off+2] = 0
+					dst.Pix[off+3] = 0
+				} else {
+					dst.Pix[off+3] = uint8((uint16(a)*uint16(scale) + 127) / 255)
 				}
-				dst.SetNRGBA(x, y, color.NRGBA{
-					R: uint8(math.Round(rf * 255)),
-					G: uint8(math.Round(gf * 255)),
-					B: uint8(math.Round(bf * 255)),
-					A: uint8(math.Round(alpha * float64(a>>8))),
-				})
 			}
 		}
 		return dst, nil
 
 	case BGRemoveColorKey:
-		kr, kg, kb := float64(spec.KeyR), float64(spec.KeyG), float64(spec.KeyB)
+		kr, kg, kb := int32(spec.KeyR), int32(spec.KeyG), int32(spec.KeyB)
+		maxDistSq := int32(maxDist * maxDist)
+		totalFeather := maxDist + feather
+		maxFeatherSq := int32(math.Ceil(totalFeather * totalFeather))
 		for y := 0; y < h; y++ {
 			if y&63 == 0 && ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
+			rowOff := y * dst.Stride
 			for x := 0; x < w; x++ {
-				nrgba := toNRGBA(src.At(b.Min.X+x, b.Min.Y+y))
-				if nrgba.A == 0 {
+				off := rowOff + x*4
+				a := dst.Pix[off+3]
+				if a == 0 {
 					continue
 				}
-				d := rgbDist(float64(nrgba.R), float64(nrgba.G), float64(nrgba.B), kr, kg, kb)
-				if d <= maxDist {
-					nrgba.A = 0
-				} else if feather > 0 && d < maxDist+feather {
+				dr := int32(dst.Pix[off]) - kr
+				dg := int32(dst.Pix[off+1]) - kg
+				db := int32(dst.Pix[off+2]) - kb
+				d2 := dr*dr + dg*dg + db*db
+				if d2 <= maxDistSq {
+					dst.Pix[off+3] = 0
+				} else if feather > 0 && d2 < maxFeatherSq {
+					d := math.Sqrt(float64(d2))
 					ratio := (d - maxDist) / feather
-					nrgba.A = uint8(math.Round(float64(nrgba.A) * ratio))
+					dst.Pix[off+3] = uint8(math.Round(float64(a) * ratio))
 				}
-				dst.SetNRGBA(x, y, nrgba)
 			}
 		}
 		return dst, nil
 
-	default: // BGRemoveCornerFlood
-		// Sample average color across the 4 image corners.
-		corners := [][2]int{{0, 0}, {w - 1, 0}, {0, h - 1}, {w - 1, h - 1}}
-		var sumR, sumG, sumB float64
+	default: // BGRemoveCornerFlood (scanline flood fill)
+		corners := [4][2]int{{0, 0}, {w - 1, 0}, {0, h - 1}, {w - 1, h - 1}}
+		var sumR, sumG, sumB int
 		for _, pt := range corners {
-			c := toNRGBA(src.At(b.Min.X+pt[0], b.Min.Y+pt[1]))
-			sumR += float64(c.R)
-			sumG += float64(c.G)
-			sumB += float64(c.B)
+			off := pt[1]*dst.Stride + pt[0]*4
+			sumR += int(dst.Pix[off])
+			sumG += int(dst.Pix[off+1])
+			sumB += int(dst.Pix[off+2])
 		}
-		bgR, bgG, bgB := sumR/4.0, sumG/4.0, sumB/4.0
+		bgR := int32((sumR + 2) / 4)
+		bgG := int32((sumG + 2) / 4)
+		bgB := int32((sumB + 2) / 4)
 
-		// Copy source into dst first.
-		for y := 0; y < h; y++ {
-			for x := 0; x < w; x++ {
-				dst.SetNRGBA(x, y, toNRGBA(src.At(b.Min.X+x, b.Min.Y+y)))
+		maxDistSq := int32(maxDist * maxDist)
+		totalFeather := maxDist + feather
+		maxFeatherSq := int32(math.Ceil(totalFeather * totalFeather))
+
+		state := make([]uint8, w*h)
+		isBG := func(x, y int) bool {
+			off := y*dst.Stride + x*4
+			if dst.Pix[off+3] == 0 {
+				return true
 			}
+			dr := int32(dst.Pix[off]) - bgR
+			dg := int32(dst.Pix[off+1]) - bgG
+			db := int32(dst.Pix[off+2]) - bgB
+			return dr*dr+dg*dg+db*db <= maxDistSq
 		}
 
-		// BFS flood fill from all 4 borders.
-		visited := make([]bool, w*h)
-		bgMask := make([]bool, w*h)
-		queue := make([][2]int, 0, 2*(w+h))
-		enqueue := func(x, y int) {
-			idx := y*w + x
-			if visited[idx] {
+		stack := make([]floodSpan, 0, 256)
+		pushRowRuns := func(y, x0, x1 int) {
+			if y < 0 || y >= h {
 				return
 			}
-			visited[idx] = true
-			px := dst.NRGBAAt(x, y)
-			if px.A == 0 || rgbDist(float64(px.R), float64(px.G), float64(px.B), bgR, bgG, bgB) <= maxDist {
-				bgMask[idx] = true
-				queue = append(queue, [2]int{x, y})
+			rowIdx := y * w
+			x := x0
+			for x <= x1 {
+				if state[rowIdx+x] != 0 || !isBG(x, y) {
+					x++
+					continue
+				}
+				rx0 := x
+				for rx0 > 0 && state[rowIdx+rx0-1] == 0 && isBG(rx0-1, y) {
+					rx0--
+				}
+				rx1 := x
+				for rx1+1 < w && state[rowIdx+rx1+1] == 0 && isBG(rx1+1, y) {
+					rx1++
+				}
+				for kx := rx0; kx <= rx1; kx++ {
+					state[rowIdx+kx] = 1
+				}
+				stack = append(stack, floodSpan{y: int32(y), x0: int32(rx0), x1: int32(rx1)})
+				x = rx1 + 1
 			}
-		}
-		for x := 0; x < w; x++ {
-			enqueue(x, 0)
-			enqueue(x, h-1)
-		}
-		for y := 1; y < h-1; y++ {
-			enqueue(0, y)
-			enqueue(w-1, y)
 		}
 
-		dirs := [4][2]int{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}
-		for head := 0; head < len(queue); head++ {
-			if head&4095 == 0 && ctx.Err() != nil {
+		// Seed from all 4 borders.
+		pushRowRuns(0, 0, w-1)
+		if h > 1 {
+			pushRowRuns(h-1, 0, w-1)
+		}
+		for y := 1; y < h-1; y++ {
+			if state[y*w] == 0 && isBG(0, y) {
+				pushRowRuns(y, 0, 0)
+			}
+			if w > 1 && state[y*w+w-1] == 0 && isBG(w-1, y) {
+				pushRowRuns(y, w-1, w-1)
+			}
+		}
+
+		iters := 0
+		for len(stack) > 0 {
+			if iters&1023 == 0 && ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			cur := queue[head]
-			for _, d := range dirs {
-				nx, ny := cur[0]+d[0], cur[1]+d[1]
-				if nx >= 0 && nx < w && ny >= 0 && ny < h {
-					enqueue(nx, ny)
-				}
-			}
+			iters++
+			sp := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			y := int(sp.y)
+			x0 := int(sp.x0)
+			x1 := int(sp.x1)
+			pushRowRuns(y-1, x0, x1)
+			pushRowRuns(y+1, x0, x1)
 		}
 
 		for y := 0; y < h; y++ {
+			if y&63 == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			rowIdx := y * w
+			rowOff := y * dst.Stride
 			for x := 0; x < w; x++ {
-				idx := y*w + x
-				if bgMask[idx] {
-					dst.SetNRGBA(x, y, color.NRGBA{0, 0, 0, 0})
+				off := rowOff + x*4
+				if state[rowIdx+x] != 0 {
+					dst.Pix[off] = 0
+					dst.Pix[off+1] = 0
+					dst.Pix[off+2] = 0
+					dst.Pix[off+3] = 0
 					continue
 				}
-				if feather > 0 && touchesBG(bgMask, w, h, x, y) {
-					px := dst.NRGBAAt(x, y)
-					d := rgbDist(float64(px.R), float64(px.G), float64(px.B), bgR, bgG, bgB)
-					if d < maxDist+feather {
+				if feather > 0 && touchesStateBG(state, w, h, x, y) {
+					dr := int32(dst.Pix[off]) - bgR
+					dg := int32(dst.Pix[off+1]) - bgG
+					db := int32(dst.Pix[off+2]) - bgB
+					d2 := dr*dr + dg*dg + db*db
+					if d2 < maxFeatherSq {
+						d := math.Sqrt(float64(d2))
 						ratio := max(0, (d-maxDist)/feather)
-						px.A = uint8(math.Round(float64(px.A) * ratio))
-						dst.SetNRGBA(x, y, px)
+						dst.Pix[off+3] = uint8(math.Round(float64(dst.Pix[off+3]) * ratio))
 					}
 				}
 			}
@@ -186,23 +273,18 @@ func CompositeBackground(src *image.NRGBA, bgFill string) image.Image {
 	}
 }
 
-func touchesBG(mask []bool, w, h, x, y int) bool {
-	for dy := -1; dy <= 1; dy++ {
-		for dx := -1; dx <= 1; dx++ {
-			nx, ny := x+dx, y+dy
-			if nx >= 0 && nx < w && ny >= 0 && ny < h && mask[ny*w+nx] {
+func touchesStateBG(state []uint8, w, h, x, y int) bool {
+	y0 := max(0, y-1)
+	y1 := min(h-1, y+1)
+	x0 := max(0, x-1)
+	x1 := min(w-1, x+1)
+	for ny := y0; ny <= y1; ny++ {
+		row := ny * w
+		for nx := x0; nx <= x1; nx++ {
+			if state[row+nx] != 0 {
 				return true
 			}
 		}
 	}
 	return false
-}
-
-func toNRGBA(c color.Color) color.NRGBA {
-	return color.NRGBAModel.Convert(c).(color.NRGBA)
-}
-
-func rgbDist(r1, g1, b1, r2, g2, b2 float64) float64 {
-	dr, dg, db := r1-r2, g1-g2, b1-b2
-	return math.Sqrt(dr*dr + dg*dg + db*db)
 }

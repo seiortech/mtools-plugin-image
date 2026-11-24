@@ -45,7 +45,13 @@ var (
 	ErrChecksumMismatch  = errors.New("downloaded model checksum mismatch")
 	ErrInvalidOutputDir  = errors.New("invalid output directory")
 	ErrEncodeFailed      = errors.New("image encode failed")
+	ErrImageTooLarge     = errors.New("image exceeds maximum supported dimensions or file size")
 )
+
+type EncodeOptions struct {
+	Quality     int
+	FastPreview bool
+}
 
 type CropRect struct {
 	X float64 `json:"x"`
@@ -133,9 +139,11 @@ type BGRemoveSpec struct {
 	KeyR        uint8  // for color_key
 	KeyG        uint8  // for color_key
 	KeyB        uint8  // for color_key
-	BgFill      string // "transparent", "white", "sage"
-	ModelPath   string
-	RuntimePath string
+	BgFill         string // "transparent", "white", "sage"
+	ModelPath      string
+	RuntimePath    string
+	DataDir        string
+	SharedToolsDir string
 }
 
 type BatchSpec struct {

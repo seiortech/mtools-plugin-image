@@ -19,22 +19,56 @@ type imageServer struct {
 	dataDir string
 }
 
+func resolveInputFiles(inputs map[string][]string) []string {
+	if files := inputs["input_files"]; len(files) > 0 {
+		return files
+	}
+	return inputs["files"]
+}
+
+func resolvePluginDataDir(fallback string, settings map[string]string) string {
+	if settings != nil {
+		if pd := strings.TrimSpace(settings[pluginapi.SettingPluginDataDir]); pd != "" {
+			return pd
+		}
+	}
+	return fallback
+}
+
+func resolveDownloadDir(inputs map[string][]string, sharedDir, dataDir string) string {
+	if outDir := firstInput(inputs, "output_dir"); outDir != "" {
+		return outDir
+	}
+	if sharedDir != "" {
+		return filepath.Join(sharedDir, "models")
+	}
+	return filepath.Join(dataDir, "models")
+}
+
 func (s *imageServer) Inspect(ctx context.Context, params pluginapi.InspectParams) (pluginapi.InspectResult, error) {
-	modelPath, rtPath, modelErr := imgproc.ResolveAIModelPaths(
-		s.dataDir,
+	dataDir := resolvePluginDataDir(s.dataDir, params.Settings)
+	modelPath, rtPath := imgproc.ResolveAIModelComponentsIn(
+		params.SharedToolsDir(),
+		dataDir,
 		params.Settings["ai_model_path"],
 		params.Settings["onnx_runtime_path"],
 	)
 	helper := pluginapi.HelperStatus{
-		Found:   modelErr == nil,
+		Found:   modelPath != "" && rtPath != "",
 		Path:    modelPath,
-		Message: "Pure-Go background removal ready; AI U2-Net ONNX model not installed.",
+		Message: "Pure-Go background removal ready; AI U2-Net ONNX model and ONNX Runtime not installed.",
 	}
-	if modelErr == nil {
+	switch {
+	case modelPath != "" && rtPath != "":
 		helper.Message = fmt.Sprintf("AI Model (%s) + Runtime (%s) ready.", filepath.Base(modelPath), filepath.Base(rtPath))
+	case modelPath != "":
+		helper.Message = fmt.Sprintf("AI Model (%s) found; ONNX Runtime library not installed.", filepath.Base(modelPath))
+	case rtPath != "":
+		helper.Path = rtPath
+		helper.Message = fmt.Sprintf("ONNX Runtime (%s) found; AI Model (u2netp.onnx) not installed.", filepath.Base(rtPath))
 	}
 
-	if files := params.Inputs["files"]; len(files) > 0 {
+	if files := resolveInputFiles(params.Inputs); len(files) > 0 {
 		var metaLines []string
 		for _, f := range files {
 			item, err := imgproc.ProbeFile(f)
@@ -53,17 +87,18 @@ func (s *imageServer) Inspect(ctx context.Context, params pluginapi.InspectParam
 				Title: fmt.Sprintf("%d image(s) selected", len(files)),
 				Meta:  metaLines,
 			},
-			HelperStatus: map[string]pluginapi.HelperStatus{"ai_u2net": helper},
+			HelperStatus: map[string]pluginapi.HelperStatus{"u2net": helper},
 		}, nil
 	}
 
 	return pluginapi.InspectResult{
-		HelperStatus: map[string]pluginapi.HelperStatus{"ai_u2net": helper},
+		HelperStatus: map[string]pluginapi.HelperStatus{"u2net": helper},
 		Logs:         []string{helper.Message},
 	}, nil
 }
 
 func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit func(pluginapi.Progress) error) (pluginapi.RunResult, error) {
+	dataDir := resolvePluginDataDir(s.dataDir, params.Settings)
 	switch params.Action {
 	case "fetch_ai_model":
 		_ = emit(pluginapi.Progress{
@@ -71,13 +106,10 @@ func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit 
 			Done:    5,
 			Total:   100,
 			Unit:    "%",
-			Message: "Downloading U2-Net ONNX model & runtime...",
+			Message: "Downloading u2netp.onnx (~4.7 MB)...",
 		})
-		targetRoot := params.SharedToolsDir()
-		if targetRoot == "" {
-			targetRoot = s.dataDir
-		}
-		modelPath, err := imgproc.FetchAIModelAndRuntime(ctx, targetRoot, imgproc.ModelFetcherConfig{}, func(done, total float64, stage string) {
+		targetDir := resolveDownloadDir(params.Inputs, params.SharedToolsDir(), dataDir)
+		modelPath, err := imgproc.FetchAIModel(ctx, targetDir, imgproc.ModelFetcherConfig{}, func(done, total float64, stage string) {
 			pct := 50.0
 			if total > 0 {
 				pct = done / total * 100
@@ -99,8 +131,39 @@ func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit 
 			Summary: "AI model installed at " + modelPath,
 		}, nil
 
+	case "fetch_onnxruntime_lib", "fetch_onnx_runtime":
+		_ = emit(pluginapi.Progress{
+			JobID:   params.JobID,
+			Done:    5,
+			Total:   100,
+			Unit:    "%",
+			Message: "Downloading ONNX Runtime...",
+		})
+		targetDir := resolveDownloadDir(params.Inputs, params.SharedToolsDir(), dataDir)
+		rtPath, err := imgproc.FetchONNXRuntime(ctx, targetDir, imgproc.ModelFetcherConfig{}, func(done, total float64, stage string) {
+			pct := 50.0
+			if total > 0 {
+				pct = done / total * 100
+			}
+			_ = emit(pluginapi.Progress{
+				JobID:   params.JobID,
+				Done:    pct,
+				Total:   100,
+				Unit:    "%",
+				Message: stage,
+			})
+		})
+		if err != nil {
+			return pluginapi.RunResult{JobID: params.JobID}, err
+		}
+		return pluginapi.RunResult{
+			JobID:   params.JobID,
+			Outputs: []string{rtPath},
+			Summary: "ONNX Runtime installed at " + rtPath,
+		}, nil
+
 	case "compress", "resize_crop", "strip_exif", "remove_bg":
-		files := params.Inputs["files"]
+		files := resolveInputFiles(params.Inputs)
 		if len(files) == 0 {
 			return pluginapi.RunResult{JobID: params.JobID}, imgproc.ErrEmptyInput
 		}
@@ -123,18 +186,62 @@ func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit 
 		if err != nil {
 			return pluginapi.RunResult{JobID: params.JobID}, err
 		}
-		if targetFmt == "" {
+		if targetFmt == "" || params.Action == "strip_exif" {
 			targetFmt = imgproc.FormatOriginal
 		}
-		quality := intInput(params.Inputs, "quality", 82)
+		quality := intInput(params.Inputs, "quality", intSetting(params.Settings, "default_quality", 82))
+		maxKB := intInput(params.Inputs, "max_size_kb", 0)
+		rw := intInput(params.Inputs, "width", 0)
+		rh := intInput(params.Inputs, "height", 0)
+		resizeMode := parseResizeMode(firstInput(params.Inputs, "resize_mode"))
+		var pct float64
+		if resizeMode == imgproc.ResizePercent {
+			pct = float64(rw)
+			if pct <= 0 {
+				pct = 50
+			}
+		}
+
+		autoOrient := boolInput(params.Inputs, params.Settings, "auto_orient", true)
+		preserveICC := boolInput(params.Inputs, params.Settings, "preserve_icc", true)
+		overwrite := boolInput(params.Inputs, params.Settings, "overwrite", false) && params.Action == "strip_exif"
+		stripMeta := params.Action == "strip_exif" || boolInput(params.Inputs, params.Settings, "strip_exif", false)
+
+		bgMode := parseBGRemoveMode(firstInput(params.Inputs, "bg_mode"))
+		tolerance := intInput(params.Inputs, "tolerance", 24)
+
 		spec := imgproc.BatchSpec{
-			Mode:          params.Action,
-			Items:         items,
-			TargetFormat:  targetFmt,
-			Quality:       quality,
+			Mode:           params.Action,
+			Items:          items,
+			TargetFormat:   targetFmt,
+			Quality:        quality,
+			TargetMaxBytes: int64(maxKB) * 1024,
+			AutoDownscale:  maxKB > 0,
+			Resize: imgproc.ResizeSpec{
+				Mode:       resizeMode,
+				Width:      rw,
+				Height:     rh,
+				Percent:    pct,
+				KeepAspect: true,
+			},
+			BGRemove: imgproc.BGRemoveSpec{
+				Mode:           bgMode,
+				Tolerance:      tolerance,
+				Feather:        2,
+				KeyR:           255,
+				KeyG:           255,
+				KeyB:           255,
+				BgFill:         "transparent",
+				ModelPath:      strings.TrimSpace(params.Settings["ai_model_path"]),
+				RuntimePath:    strings.TrimSpace(params.Settings["onnx_runtime_path"]),
+				DataDir:        dataDir,
+				SharedToolsDir: params.SharedToolsDir(),
+			},
+			StripMetadata: stripMeta,
 			LosslessStrip: params.Action == "strip_exif",
-			PreserveICC:   true,
-			AutoOrient:    true,
+			PreserveICC:   preserveICC,
+			AutoOrient:    autoOrient,
+			Overwrite:     overwrite,
 			OutDir:        outDir,
 			Suffix:        "_out",
 		}
@@ -178,7 +285,56 @@ func intInput(inputs map[string][]string, key string, fallback int) int {
 	return fallback
 }
 
+func intSetting(settings map[string]string, key string, fallback int) int {
+	if s := strings.TrimSpace(settings[key]); s != "" {
+		if v, err := strconv.Atoi(s); err == nil {
+			return v
+		}
+	}
+	return fallback
+}
+
+func boolInput(inputs map[string][]string, settings map[string]string, key string, fallback bool) bool {
+	if s := strings.ToLower(firstInput(inputs, key)); s != "" {
+		return s == "true" || s == "1"
+	}
+	if s := strings.ToLower(strings.TrimSpace(settings[key])); s != "" {
+		return s == "true" || s == "1"
+	}
+	return fallback
+}
+
+func parseResizeMode(s string) imgproc.ResizeMode {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "fit":
+		return imgproc.ResizeFit
+	case "exact":
+		return imgproc.ResizeExact
+	case "percent":
+		return imgproc.ResizePercent
+	default:
+		return imgproc.ResizeNone
+	}
+}
+
+func parseBGRemoveMode(s string) imgproc.BGRemoveMode {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case string(imgproc.BGRemovePaperLuminance):
+		return imgproc.BGRemovePaperLuminance
+	case string(imgproc.BGRemoveColorKey):
+		return imgproc.BGRemoveColorKey
+	case string(imgproc.BGRemoveAISubject):
+		return imgproc.BGRemoveAISubject
+	default:
+		return imgproc.BGRemoveCornerFlood
+	}
+}
+
 func main() {
+	// Detach os.Stdout for JSON-RPC stdio so third-party/WASI libraries cannot corrupt framing.
+	rpcOut := os.Stdout
+	os.Stdout = os.Stderr
+
 	dataDir := os.Getenv("MTOOLS_PLUGIN_DATA_DIR")
 	if dataDir == "" {
 		dataDir = filepath.Join(os.TempDir(), "mtools-plugin-image")
@@ -187,13 +343,15 @@ func main() {
 	if err != nil {
 		os.Exit(1)
 	}
+	defer func() { _ = live.Close(context.Background()) }()
+
 	identity := pluginapi.InitializeResult{
 		Protocol: pluginapi.Protocol,
 		PluginID: "com.mtools.image",
 		Version:  "1.0.0",
 	}
 	server := &imageServer{dataDir: dataDir}
-	if err := pluginapi.ServeLive(context.Background(), os.Stdin, os.Stdout, identity, server, live); err != nil {
+	if err := pluginapi.ServeLive(context.Background(), os.Stdin, rpcOut, identity, server, live); err != nil {
 		os.Exit(1)
 	}
 }

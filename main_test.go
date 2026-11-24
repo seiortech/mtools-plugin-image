@@ -4,6 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"image"
 	"image/color"
@@ -11,11 +14,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/seiortech/mtools-plugin-image/imgui"
+	"github.com/seiortech/mtools-plugin-image/internal/imgproc"
 	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
@@ -74,6 +79,119 @@ func TestImageServerRunAndInspect(t *testing.T) {
 	}
 	if _, err := os.Stat(res.Outputs[0]); err != nil {
 		t.Fatalf("missing output file %s: %v", res.Outputs[0], err)
+	}
+
+	// Declarative input_files + strip_exif + u2net helper key parity
+	insp2, err := srv.Inspect(context.Background(), pluginapi.InspectParams{
+		Tool:   "image",
+		Inputs: map[string][]string{"input_files": {inPath}},
+	})
+	if err != nil {
+		t.Fatalf("Inspect(input_files): %v", err)
+	}
+	if _, ok := insp2.HelperStatus["u2net"]; !ok {
+		t.Fatalf("expected helper status under key 'u2net', got %+v", insp2.HelperStatus)
+	}
+	stripDir := filepath.Join(dir, "strip-out")
+	resStrip, err := srv.Run(context.Background(), pluginapi.RunParams{
+		JobID:  "job-2",
+		Tool:   "image",
+		Action: "strip_exif",
+		Inputs: map[string][]string{
+			"input_files": {inPath},
+			"output_dir":  {stripDir},
+		},
+	}, func(pluginapi.Progress) error { return nil })
+	if err != nil || len(resStrip.Outputs) != 1 || filepath.Ext(resStrip.Outputs[0]) != ".png" {
+		t.Fatalf("Run(strip_exif): err=%v res=%+v", err, resStrip)
+	}
+
+	// Partial AI component status in Inspect (model present, runtime missing -> Found=false with model filename in Message)
+	sharedDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(sharedDir, "u2netp.onnx"), []byte("weights"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	inspPartial, err := srv.Inspect(context.Background(), pluginapi.InspectParams{
+		Tool: "image",
+		Settings: map[string]string{
+			pluginapi.SettingSharedToolsDir: sharedDir,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Inspect(partial AI): %v", err)
+	}
+	st := inspPartial.HelperStatus["u2net"]
+	if st.Found || !strings.Contains(st.Message, "u2netp.onnx") || !strings.Contains(st.Message, "ONNX Runtime") {
+		t.Fatalf("unexpected partial u2net HelperStatus: %+v", st)
+	}
+
+	// When both exist, Found=true
+	rtName, err := imgproc.PlatformONNXRuntimeLibraryName()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sharedDir, rtName), []byte("rt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	inspReady, err := srv.Inspect(context.Background(), pluginapi.InspectParams{
+		Tool: "image",
+		Settings: map[string]string{
+			pluginapi.SettingSharedToolsDir: sharedDir,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Inspect(ready AI): %v", err)
+	}
+	if !inspReady.HelperStatus["u2net"].Found {
+		t.Fatalf("expected u2net Found=true when both model and runtime exist, got %+v", inspReady.HelperStatus["u2net"])
+	}
+}
+
+func TestManifestAndSurfacesSchemaValid(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawManifest, err := os.ReadFile("manifest.json")
+	if err != nil {
+		t.Fatalf("read manifest.json: %v", err)
+	}
+	var m pluginapi.Manifest
+	if err := json.Unmarshal(rawManifest, &m); err != nil {
+		t.Fatalf("unmarshal manifest.json: %v", err)
+	}
+	m.Platform = runtime.GOOS + "-" + runtime.GOARCH
+	m.Publisher.PublicKey = base64.StdEncoding.EncodeToString(pub)
+	m.Files = map[string]pluginapi.FileInfo{
+		m.Entry.Path: {
+			SHA256:     strings.Repeat("a", 64),
+			Size:       1024,
+			Executable: true,
+		},
+		pluginapi.SurfaceFile: {
+			SHA256: strings.Repeat("b", 64),
+			Size:   1024,
+		},
+	}
+	rawSurfaces, err := os.ReadFile("surfaces.json")
+	if err != nil {
+		t.Fatalf("read surfaces.json: %v", err)
+	}
+	doc, err := pluginapi.DecodeSurfaces(rawSurfaces, m)
+	if err != nil {
+		t.Fatalf("DecodeSurfaces(surfaces.json): %v", err)
+	}
+	var hasFetchModel, hasFetchRT bool
+	for _, a := range doc.Tools[0].Actions {
+		if a.ID == "fetch_ai_model" {
+			hasFetchModel = true
+		}
+		if a.ID == "fetch_onnxruntime_lib" {
+			hasFetchRT = true
+		}
+	}
+	if !hasFetchModel || !hasFetchRT {
+		t.Fatalf("expected fetch_ai_model and fetch_onnxruntime_lib actions, got model=%v rt=%v", hasFetchModel, hasFetchRT)
 	}
 }
 

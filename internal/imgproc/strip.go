@@ -6,13 +6,17 @@ import (
 	"errors"
 	"image"
 	"image/color"
+	"image/draw"
 	"regexp"
+
+	"github.com/disintegration/imaging"
 )
 
 var (
-	pngMagic = []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}
+	pngMagic      = []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}
 	svgCommentRe  = regexp.MustCompile(`(?s)<!--.*?-->`)
 	svgMetadataRe = regexp.MustCompile(`(?is)<metadata\b[^>]*>.*?</metadata>`)
+	iccPrefix     = []byte("ICC_PROFILE\x00")
 )
 
 // StripMetadataLossless removes EXIF, XMP, IPTC, comments, and (optionally) ICC
@@ -87,8 +91,9 @@ func stripJPEG(src []byte, preserveICC bool) ([]byte, error) {
 		switch {
 		case marker == 0xe1: // APP1: EXIF / XMP
 			drop = true
-		case marker == 0xe2: // APP2: ICC_PROFILE (keep only if preserveICC)
-			if !preserveICC {
+		case marker == 0xe2: // APP2: keep only ICC_PROFILE\0 when preserveICC is true (strip MPF/FlashPix)
+			payload := src[i+2 : i+segLen]
+			if !preserveICC || !bytes.HasPrefix(payload, iccPrefix) {
 				drop = true
 			}
 		case marker >= 0xe3 && marker <= 0xef: // APP3..APP15 (IPTC, Adobe, etc.)
@@ -117,12 +122,12 @@ func stripPNG(src []byte, preserveICC bool) ([]byte, error) {
 
 	i := len(pngMagic)
 	for i+12 <= len(src) {
-		chunkLen := int(binary.BigEndian.Uint32(src[i : i+4]))
+		chunkLen := uint64(binary.BigEndian.Uint32(src[i : i+4]))
 		chunkType := string(src[i+4 : i+8])
-		total := 12 + chunkLen
-		if chunkLen < 0 || i+total > len(src) {
+		if chunkLen > uint64(len(src)-i-12) {
 			return nil, errors.New("corrupt PNG chunk")
 		}
+		total := 12 + int(chunkLen)
 		drop := false
 		switch chunkType {
 		case "eXIf", "tEXt", "iTXt", "zTXt", "tIME":
@@ -147,18 +152,20 @@ func stripWebP(src []byte, preserveICC bool) ([]byte, error) {
 	if len(src) < 12 || string(src[0:4]) != "RIFF" || string(src[8:12]) != "WEBP" {
 		return nil, errors.New("not a valid WebP RIFF stream")
 	}
-	var body bytes.Buffer
-	body.Grow(len(src))
-	body.WriteString("WEBP")
+	var out bytes.Buffer
+	out.Grow(len(src))
+	out.WriteString("RIFF\x00\x00\x00\x00WEBP")
 
+	var vp8xBuf [64]byte
 	i := 12
 	for i+8 <= len(src) {
 		fourCC := string(src[i : i+4])
-		chunkSize := int(binary.LittleEndian.Uint32(src[i+4 : i+8]))
+		chunkSize := uint64(binary.LittleEndian.Uint32(src[i+4 : i+8]))
 		padded := chunkSize + (chunkSize & 1)
-		if chunkSize < 0 || i+8+padded > len(src) {
+		if padded > uint64(len(src)-i-8) {
 			return nil, errors.New("corrupt WebP chunk")
 		}
+		total := 8 + int(padded)
 		drop := false
 		switch fourCC {
 		case "EXIF", "XMP ":
@@ -169,28 +176,24 @@ func stripWebP(src []byte, preserveICC bool) ([]byte, error) {
 			}
 		}
 		if !drop {
-			chunk := make([]byte, 8+padded)
-			copy(chunk, src[i:i+8+padded])
-			if fourCC == "VP8X" && chunkSize >= 10 {
+			if fourCC == "VP8X" && chunkSize >= 10 && total <= len(vp8xBuf) {
+				copy(vp8xBuf[:total], src[i:i+total])
 				// Clear EXIF (0x08) and XMP (0x04) flags; clear ICC (0x20) unless preserved.
-				chunk[8] &^= 0x08 | 0x04
+				vp8xBuf[8] &^= 0x08 | 0x04
 				if !preserveICC {
-					chunk[8] &^= 0x20
+					vp8xBuf[8] &^= 0x20
 				}
+				out.Write(vp8xBuf[:total])
+			} else {
+				out.Write(src[i : i+total])
 			}
-			body.Write(chunk)
 		}
-		i += 8 + padded
+		i += total
 	}
 
-	var out bytes.Buffer
-	out.Grow(8 + body.Len())
-	out.WriteString("RIFF")
-	var sz [4]byte
-	binary.LittleEndian.PutUint32(sz[:], uint32(body.Len()))
-	out.Write(sz[:])
-	out.Write(body.Bytes())
-	return out.Bytes(), nil
+	b := out.Bytes()
+	binary.LittleEndian.PutUint32(b[4:8], uint32(len(b)-8))
+	return b, nil
 }
 
 // ApplyOrientation transforms pixels according to EXIF Orientation (1..8)
@@ -199,67 +202,34 @@ func ApplyOrientation(src image.Image, orientation int) image.Image {
 	if src == nil || orientation <= 1 || orientation > 8 {
 		return src
 	}
-	b := src.Bounds()
-	w, h := b.Dx(), b.Dy()
 	switch orientation {
 	case 2: // Flip horizontal
-		dst := image.NewNRGBA(image.Rect(0, 0, w, h))
-		for y := 0; y < h; y++ {
-			for x := 0; x < w; x++ {
-				dst.Set(w-1-x, y, src.At(b.Min.X+x, b.Min.Y+y))
-			}
-		}
-		return dst
+		return imaging.FlipH(src)
 	case 3: // Rotate 180
-		dst := image.NewNRGBA(image.Rect(0, 0, w, h))
-		for y := 0; y < h; y++ {
-			for x := 0; x < w; x++ {
-				dst.Set(w-1-x, h-1-y, src.At(b.Min.X+x, b.Min.Y+y))
-			}
-		}
-		return dst
+		return imaging.Rotate180(src)
 	case 4: // Flip vertical
-		dst := image.NewNRGBA(image.Rect(0, 0, w, h))
-		for y := 0; y < h; y++ {
-			for x := 0; x < w; x++ {
-				dst.Set(x, h-1-y, src.At(b.Min.X+x, b.Min.Y+y))
-			}
-		}
-		return dst
+		return imaging.FlipV(src)
 	case 5: // Transpose (FlipH + Rotate 270 CW)
-		dst := image.NewNRGBA(image.Rect(0, 0, h, w))
-		for y := 0; y < h; y++ {
-			for x := 0; x < w; x++ {
-				dst.Set(y, x, src.At(b.Min.X+x, b.Min.Y+y))
-			}
-		}
-		return dst
-	case 6: // Rotate 90 CW
-		dst := image.NewNRGBA(image.Rect(0, 0, h, w))
-		for y := 0; y < h; y++ {
-			for x := 0; x < w; x++ {
-				dst.Set(h-1-y, x, src.At(b.Min.X+x, b.Min.Y+y))
-			}
-		}
-		return dst
+		return imaging.Transpose(src)
+	case 6: // Rotate 90 CW (imaging rotates CCW)
+		return imaging.Rotate270(src)
 	case 7: // Transverse (FlipH + Rotate 90 CW)
-		dst := image.NewNRGBA(image.Rect(0, 0, h, w))
-		for y := 0; y < h; y++ {
-			for x := 0; x < w; x++ {
-				dst.Set(h-1-y, w-1-x, src.At(b.Min.X+x, b.Min.Y+y))
-			}
-		}
-		return dst
+		return imaging.Transverse(src)
 	case 8: // Rotate 270 CW (90 CCW)
-		dst := image.NewNRGBA(image.Rect(0, 0, h, w))
-		for y := 0; y < h; y++ {
-			for x := 0; x < w; x++ {
-				dst.Set(y, w-1-x, src.At(b.Min.X+x, b.Min.Y+y))
-			}
-		}
-		return dst
+		return imaging.Rotate90(src)
 	default:
 		return src
+	}
+}
+
+func isOpaqueImage(src image.Image) bool {
+	switch im := src.(type) {
+	case *image.YCbCr, *image.Gray, *image.Gray16, *image.CMYK:
+		return true
+	case interface{ Opaque() bool }:
+		return im.Opaque()
+	default:
+		return false
 	}
 }
 
@@ -268,21 +238,64 @@ func FlattenOpaque(src image.Image, bg color.RGBA) *image.RGBA {
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
-	bgR, bgG, bgB := float64(bg.R), float64(bg.G), float64(bg.B)
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			r, g, bl, a := src.At(b.Min.X+x, b.Min.Y+y).RGBA()
-			af := float64(a) / 65535.0
-			rf := float64(r>>8)*af + bgR*(1-af)
-			gf := float64(g>>8)*af + bgG*(1-af)
-			bf := float64(bl>>8)*af + bgB*(1-af)
-			dst.SetRGBA(x, y, color.RGBA{
-				R: uint8(rf + 0.5),
-				G: uint8(gf + 0.5),
-				B: uint8(bf + 0.5),
-				A: 255,
-			})
+	bgR, bgG, bgB := uint32(bg.R), uint32(bg.G), uint32(bg.B)
+
+	switch s := src.(type) {
+	case *image.NRGBA:
+		for y := 0; y < h; y++ {
+			srcOff := (b.Min.Y+y-s.Rect.Min.Y)*s.Stride + (b.Min.X-s.Rect.Min.X)*4
+			dstOff := y * dst.Stride
+			for x := 0; x < w; x++ {
+				sp := s.Pix[srcOff : srcOff+4 : srcOff+4]
+				dp := dst.Pix[dstOff : dstOff+4 : dstOff+4]
+				a := uint32(sp[3])
+				switch a {
+				case 255:
+					dp[0], dp[1], dp[2], dp[3] = sp[0], sp[1], sp[2], 255
+				case 0:
+					dp[0], dp[1], dp[2], dp[3] = uint8(bgR), uint8(bgG), uint8(bgB), 255
+				default:
+					inv := 255 - a
+					dp[0] = uint8((uint32(sp[0])*a + bgR*inv + 127) / 255)
+					dp[1] = uint8((uint32(sp[1])*a + bgG*inv + 127) / 255)
+					dp[2] = uint8((uint32(sp[2])*a + bgB*inv + 127) / 255)
+					dp[3] = 255
+				}
+				srcOff += 4
+				dstOff += 4
+			}
 		}
+		return dst
+
+	case *image.RGBA:
+		for y := 0; y < h; y++ {
+			srcOff := (b.Min.Y+y-s.Rect.Min.Y)*s.Stride + (b.Min.X-s.Rect.Min.X)*4
+			dstOff := y * dst.Stride
+			for x := 0; x < w; x++ {
+				sp := s.Pix[srcOff : srcOff+4 : srcOff+4]
+				dp := dst.Pix[dstOff : dstOff+4 : dstOff+4]
+				a := uint32(sp[3])
+				switch a {
+				case 255:
+					dp[0], dp[1], dp[2], dp[3] = sp[0], sp[1], sp[2], 255
+				case 0:
+					dp[0], dp[1], dp[2], dp[3] = uint8(bgR), uint8(bgG), uint8(bgB), 255
+				default:
+					inv := 255 - a
+					dp[0] = uint8(min(255, uint32(sp[0])+(bgR*inv+127)/255))
+					dp[1] = uint8(min(255, uint32(sp[1])+(bgG*inv+127)/255))
+					dp[2] = uint8(min(255, uint32(sp[2])+(bgB*inv+127)/255))
+					dp[3] = 255
+				}
+				srcOff += 4
+				dstOff += 4
+			}
+		}
+		return dst
+
+	default:
+		draw.Draw(dst, dst.Bounds(), &image.Uniform{C: color.RGBA{R: bg.R, G: bg.G, B: bg.B, A: 255}}, image.Point{}, draw.Src)
+		draw.Draw(dst, dst.Bounds(), src, b.Min, draw.Over)
+		return dst
 	}
-	return dst
 }

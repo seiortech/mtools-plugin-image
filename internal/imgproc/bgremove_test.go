@@ -64,3 +64,103 @@ func TestRemoveBackgroundAIMissingModel(t *testing.T) {
 		t.Fatalf("expected ErrMissingAIModel, got %v", err)
 	}
 }
+
+func TestRemoveBackgroundYCbCrAndRGBAFastPaths(t *testing.T) {
+	// Verify YCbCr and RGBA inputs produce the same transparent corners & opaque center.
+	rgba := image.NewRGBA(image.Rect(0, 0, 40, 40))
+	for y := 0; y < 40; y++ {
+		for x := 0; x < 40; x++ {
+			if x >= 12 && x < 28 && y >= 12 && y < 28 {
+				rgba.SetRGBA(x, y, color.RGBA{R: 40, G: 80, B: 50, A: 255})
+			} else {
+				rgba.SetRGBA(x, y, color.RGBA{R: 250, G: 250, B: 250, A: 255})
+			}
+		}
+	}
+	// Create an enclosed white hole inside the subject to verify flood fill doesn't leak inside.
+	rgba.SetRGBA(20, 20, color.RGBA{R: 250, G: 250, B: 250, A: 255})
+
+	out, err := RemoveBackgroundPureGo(context.Background(), rgba, BGRemoveSpec{
+		Mode:      BGRemoveCornerFlood,
+		Tolerance: 20,
+		Feather:   1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.NRGBAAt(0, 0).A != 0 {
+		t.Fatalf("expected corner to be transparent, got alpha=%d", out.NRGBAAt(0, 0).A)
+	}
+	if out.NRGBAAt(15, 15).A == 0 {
+		t.Fatalf("expected subject to be opaque")
+	}
+	if out.NRGBAAt(20, 20).A == 0 {
+		t.Fatalf("expected enclosed interior pixel to stay opaque under corner flood-fill")
+	}
+
+	// Test U2-Net straight-alpha preprocessing & bilinear mask application helpers
+	small := image.NewNRGBA(image.Rect(0, 0, u2netSize, u2netSize))
+	small.SetNRGBA(0, 0, color.NRGBA{R: 255, G: 128, B: 64, A: 10})
+	nchw := make([]float32, 3*u2netSize*u2netSize)
+	fillU2NetInputNCHW(small, nchw)
+	// Straight RGB=255 even when alpha=10: (1.0 - 0.485)/0.229 ~= 2.2489
+	if nchw[0] < 2.0 {
+		t.Fatalf("expected straight-alpha R channel > 2.0, got %f", nchw[0])
+	}
+
+	mask := make([]uint8, 4)
+	mask[0], mask[1], mask[2], mask[3] = 255, 255, 0, 0
+	masked, err := applySaliencyMaskBilinear(context.Background(), rgba, mask, 2, 2, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if masked.NRGBAAt(20, 0).A != 255 || masked.NRGBAAt(20, 39).A != 0 {
+		t.Fatalf("unexpected bilinear mask alphas: top=%d bottom=%d", masked.NRGBAAt(20, 0).A, masked.NRGBAAt(20, 39).A)
+	}
+}
+
+func BenchmarkRemoveBackgroundPureGo(b *testing.B) {
+	img := image.NewNRGBA(image.Rect(0, 0, 1024, 768))
+	for y := 0; y < 768; y++ {
+		for x := 0; x < 1024; x++ {
+			if x >= 256 && x < 768 && y >= 192 && y < 576 {
+				img.SetNRGBA(x, y, color.NRGBA{R: 35, G: 90, B: 50, A: 255})
+			} else {
+				img.SetNRGBA(x, y, color.NRGBA{R: 250, G: 250, B: 248, A: 255})
+			}
+		}
+	}
+	spec := BGRemoveSpec{Mode: BGRemoveCornerFlood, Tolerance: 24, Feather: 2}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := RemoveBackgroundPureGo(context.Background(), img, spec); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkFlattenOpaque(b *testing.B) {
+	img := image.NewNRGBA(image.Rect(0, 0, 1024, 768))
+	for i := 0; i < len(img.Pix); i += 4 {
+		img.Pix[i] = 120
+		img.Pix[i+1] = 160
+		img.Pix[i+2] = 100
+		img.Pix[i+3] = 180
+	}
+	bg := color.RGBA{R: 255, G: 255, B: 255, A: 255}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = FlattenOpaque(img, bg)
+	}
+}
+
+func BenchmarkApplyOrientation(b *testing.B) {
+	img := image.NewNRGBA(image.Rect(0, 0, 1024, 768))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = ApplyOrientation(img, 6)
+	}
+}

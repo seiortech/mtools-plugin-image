@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"image"
-	"image/color"
 	"math"
 	"sync"
 
@@ -12,16 +11,69 @@ import (
 	"github.com/disintegration/imaging"
 )
 
+const u2netSize = 320
+
 var (
 	ortInitMu    sync.Mutex
 	ortInitReady bool
+	ortInitPath  string
+
+	u2netMu    sync.Mutex
+	u2netCache *u2netCachedSession
 )
 
-func ensureORT(runtimePath string) error {
+type u2netCachedSession struct {
+	modelPath   string
+	runtimePath string
+	inData      []float32
+	outData     []float32
+	inTensor    *ort.Tensor[float32]
+	outTensor   *ort.Tensor[float32]
+	sess        *ort.AdvancedSession
+}
+
+func (c *u2netCachedSession) destroy() {
+	if c == nil {
+		return
+	}
+	if c.sess != nil {
+		_ = c.sess.Destroy()
+		c.sess = nil
+	}
+	if c.inTensor != nil {
+		_ = c.inTensor.Destroy()
+		c.inTensor = nil
+	}
+	if c.outTensor != nil {
+		_ = c.outTensor.Destroy()
+		c.outTensor = nil
+	}
+}
+
+// CloseAISession releases the cached U2-Net ONNX session and pinned tensors.
+func CloseAISession() {
+	u2netMu.Lock()
+	defer u2netMu.Unlock()
+	if u2netCache != nil {
+		u2netCache.destroy()
+		u2netCache = nil
+	}
+}
+
+func ensureORTLocked(runtimePath string) error {
 	ortInitMu.Lock()
 	defer ortInitMu.Unlock()
-	if ortInitReady {
+	if ortInitReady && (ortInitPath == runtimePath || runtimePath == "") {
 		return nil
+	}
+	if ortInitReady && ortInitPath != runtimePath {
+		if u2netCache != nil {
+			u2netCache.destroy()
+			u2netCache = nil
+		}
+		_ = ort.DestroyEnvironment()
+		ortInitReady = false
+		ortInitPath = ""
 	}
 	if err := ort.SetSharedLibraryPath(runtimePath); err != nil {
 		return err
@@ -30,7 +82,119 @@ func ensureORT(runtimePath string) error {
 		return err
 	}
 	ortInitReady = true
+	ortInitPath = runtimePath
 	return nil
+}
+
+func getOrOpenU2NetSessionLocked(modelPath, runtimePath string) (*u2netCachedSession, error) {
+	if u2netCache != nil && u2netCache.modelPath == modelPath && u2netCache.runtimePath == runtimePath {
+		return u2netCache, nil
+	}
+	if u2netCache != nil {
+		u2netCache.destroy()
+		u2netCache = nil
+	}
+
+	inData := make([]float32, 1*3*u2netSize*u2netSize)
+	inTensor, err := ort.NewTensor(ort.NewShape(1, 3, u2netSize, u2netSize), inData)
+	if err != nil {
+		return nil, err
+	}
+	outData := make([]float32, u2netSize*u2netSize)
+	outTensor, err := ort.NewTensor(ort.NewShape(1, 1, u2netSize, u2netSize), outData)
+	if err != nil {
+		_ = inTensor.Destroy()
+		return nil, err
+	}
+	sess, err := openU2NetSession(modelPath, inTensor, outTensor)
+	if err != nil {
+		_ = outTensor.Destroy()
+		_ = inTensor.Destroy()
+		return nil, err
+	}
+	u2netCache = &u2netCachedSession{
+		modelPath:   modelPath,
+		runtimePath: runtimePath,
+		inData:      inData,
+		outData:     outData,
+		inTensor:    inTensor,
+		outTensor:   outTensor,
+		sess:        sess,
+	}
+	return u2netCache, nil
+}
+
+// fillU2NetInputNCHW populates NCHW float32 tensor data from straight-alpha NRGBA pixels.
+func fillU2NetInputNCHW(resized *image.NRGBA, nchw []float32) {
+	mean := [3]float32{0.485, 0.456, 0.406}
+	std := [3]float32{0.229, 0.224, 0.225}
+	const plane = u2netSize * u2netSize
+	const inv255 = float32(1.0 / 255.0)
+
+	rb := resized.Bounds()
+	for y := 0; y < u2netSize; y++ {
+		rowOff := (rb.Min.Y + y - resized.Rect.Min.Y) * resized.Stride
+		rowBase := y * u2netSize
+		for x := 0; x < u2netSize; x++ {
+			off := rowOff + (rb.Min.X+x-resized.Rect.Min.X)*4
+			idx := rowBase + x
+			nchw[idx] = (float32(resized.Pix[off])*inv255 - mean[0]) / std[0]
+			nchw[plane+idx] = (float32(resized.Pix[off+1])*inv255 - mean[1]) / std[1]
+			nchw[2*plane+idx] = (float32(resized.Pix[off+2])*inv255 - mean[2]) / std[2]
+		}
+	}
+}
+
+// applySaliencyMaskBilinear applies a low-res grayscale saliency mask onto src
+// using bilinear sampling directly on dst.Pix without allocating a full-res mask buffer.
+func applySaliencyMaskBilinear(ctx context.Context, src image.Image, mask []uint8, maskW, maskH int, feather int) (*image.NRGBA, error) {
+	dst := imageToNRGBACopy(src)
+	b := dst.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 || len(mask) < maskW*maskH || maskW <= 0 || maskH <= 0 {
+		return dst, nil
+	}
+
+	xScale := float64(maskW-1) / float64(max(w-1, 1))
+	yScale := float64(maskH-1) / float64(max(h-1, 1))
+	_ = feather
+
+	for y := 0; y < h; y++ {
+		if y&63 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		fy := float64(y) * yScale
+		y0 := int(fy)
+		y1 := min(y0+1, maskH-1)
+		wy := fy - float64(y0)
+		wy0 := 1.0 - wy
+
+		rowOff := y * dst.Stride
+		mRow0 := y0 * maskW
+		mRow1 := y1 * maskW
+		for x := 0; x < w; x++ {
+			fx := float64(x) * xScale
+			x0 := int(fx)
+			x1 := min(x0+1, maskW-1)
+			wx := fx - float64(x0)
+
+			v00 := float64(mask[mRow0+x0])
+			v10 := float64(mask[mRow0+x1])
+			v01 := float64(mask[mRow1+x0])
+			v11 := float64(mask[mRow1+x1])
+
+			top := v00*(1.0-wx) + v10*wx
+			bot := v01*(1.0-wx) + v11*wx
+			mVal := uint16(math.Round(top*wy0 + bot*wy))
+			if mVal > 255 {
+				mVal = 255
+			}
+
+			off := rowOff + x*4
+			dst.Pix[off+3] = uint8((uint16(dst.Pix[off+3])*mVal + 127) / 255)
+		}
+	}
+	return dst, nil
 }
 
 // RemoveBackgroundAI runs U2-Net (320x320) saliency segmentation via pure-onnx
@@ -42,100 +206,72 @@ func RemoveBackgroundAI(ctx context.Context, src image.Image, spec BGRemoveSpec,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	modelPath, runtimePath, err := ResolveAIModelPaths(dataDir, spec.ModelPath, spec.RuntimePath)
+	effectiveDataDir := spec.DataDir
+	if effectiveDataDir == "" {
+		effectiveDataDir = dataDir
+	}
+	modelPath, runtimePath, err := ResolveAIModelPathsIn(spec.SharedToolsDir, effectiveDataDir, spec.ModelPath, spec.RuntimePath)
 	if err != nil {
 		return nil, err
 	}
-	if err := ensureORT(runtimePath); err != nil {
+
+	b := src.Bounds()
+	var resized *image.NRGBA
+	if b.Dx() == u2netSize && b.Dy() == u2netSize {
+		resized = imageToNRGBACopy(src)
+	} else {
+		resized = imaging.Resize(src, u2netSize, u2netSize, imaging.Linear)
+	}
+
+	mask320 := make([]uint8, u2netSize*u2netSize)
+
+	u2netMu.Lock()
+	if err := ensureORTLocked(runtimePath); err != nil {
+		u2netMu.Unlock()
 		return nil, fmt.Errorf("init ONNX runtime: %w", err)
 	}
-
-	const netSize = 320
-	resized := imaging.Resize(src, netSize, netSize, imaging.Linear)
-	nchw := make([]float32, 1*3*netSize*netSize)
-	mean := [3]float32{0.485, 0.456, 0.406}
-	std := [3]float32{0.229, 0.224, 0.225}
-	plane := netSize * netSize
-	rb := resized.Bounds()
-	for y := 0; y < netSize; y++ {
-		for x := 0; x < netSize; x++ {
-			r, g, b, _ := resized.At(rb.Min.X+x, rb.Min.Y+y).RGBA()
-			idx := y*netSize + x
-			nchw[0*plane+idx] = (float32(r)/65535.0 - mean[0]) / std[0]
-			nchw[1*plane+idx] = (float32(g)/65535.0 - mean[1]) / std[1]
-			nchw[2*plane+idx] = (float32(b)/65535.0 - mean[2]) / std[2]
-		}
-	}
-
-	inTensor, err := ort.NewTensor(ort.NewShape(1, 3, netSize, netSize), nchw)
+	cached, err := getOrOpenU2NetSessionLocked(modelPath, runtimePath)
 	if err != nil {
+		u2netMu.Unlock()
 		return nil, err
 	}
-	defer inTensor.Destroy()
-
-	outData := make([]float32, netSize*netSize)
-	outTensor, err := ort.NewTensor(ort.NewShape(1, 1, netSize, netSize), outData)
-	if err != nil {
-		return nil, err
-	}
-	defer outTensor.Destroy()
-
-	sess, err := openU2NetSession(modelPath, inTensor, outTensor)
-	if err != nil {
-		return nil, err
-	}
-	defer sess.Destroy()
-
-	if err := sess.Run(); err != nil {
+	fillU2NetInputNCHW(resized, cached.inData)
+	if err := cached.sess.Run(); err != nil {
+		u2netMu.Unlock()
 		return nil, fmt.Errorf("ONNX inference: %w", err)
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	// Normalize saliency scores to [0..255] grayscale mask.
-	minV, maxV := outData[0], outData[0]
-	for _, v := range outData {
-		if v < minV {
-			minV = v
+	outData := cached.outData
+	if len(outData) > 0 {
+		minV, maxV := outData[0], outData[0]
+		for _, v := range outData {
+			if v < minV {
+				minV = v
+			}
+			if v > maxV {
+				maxV = v
+			}
 		}
-		if v > maxV {
-			maxV = v
+		span := maxV - minV
+		if span < 1e-6 {
+			span = 1
 		}
-	}
-	span := maxV - minV
-	if span < 1e-6 {
-		span = 1
-	}
-
-	maskSmall := image.NewGray(image.Rect(0, 0, netSize, netSize))
-	for y := 0; y < netSize; y++ {
-		for x := 0; x < netSize; x++ {
-			norm := float64(outData[y*netSize+x]-minV) / float64(span)
+		for i, v := range outData {
+			norm := float64(v-minV) / float64(span)
 			if norm < 0 {
 				norm = 0
 			} else if norm > 1 {
 				norm = 1
 			}
-			maskSmall.SetGray(x, y, color.Gray{Y: uint8(math.Round(norm * 255))})
+			mask320[i] = uint8(math.Round(norm * 255))
 		}
 	}
+	u2netMu.Unlock()
 
-	b := src.Bounds()
-	w, h := b.Dx(), b.Dy()
-	maskFull := imaging.Resize(maskSmall, w, h, imaging.Linear)
-	mb := maskFull.Bounds()
-
-	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			px := toNRGBA(src.At(b.Min.X+x, b.Min.Y+y))
-			mVal := maskFull.NRGBAAt(mb.Min.X+x, mb.Min.Y+y).R
-			px.A = uint8(uint16(px.A) * uint16(mVal) / 255)
-			dst.SetNRGBA(x, y, px)
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	return dst, nil
+
+	return applySaliencyMaskBilinear(ctx, src, mask320, u2netSize, u2netSize, spec.Feather)
 }
 
 func openU2NetSession(modelPath string, inTensor, outTensor ort.Value) (*ort.AdvancedSession, error) {

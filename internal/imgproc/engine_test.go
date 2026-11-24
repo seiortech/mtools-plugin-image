@@ -3,6 +3,7 @@ package imgproc
 import (
 	"bytes"
 	"context"
+	"errors"
 	"image"
 	"image/color"
 	"os"
@@ -158,5 +159,184 @@ func TestTargetMaxBytesAndCropResize(t *testing.T) {
 	}
 	if summary.Results[0].OutputBytes > 10*1024 {
 		t.Fatalf("output size %d exceeds 10KB target", summary.Results[0].OutputBytes)
+	}
+}
+
+func TestDecodeGuardsAndDetach(t *testing.T) {
+	dir := t.TempDir()
+
+	// 0-byte file rejected by ProbeFile and DecodeImage
+	emptyPath := filepath.Join(dir, "empty.png")
+	if err := os.WriteFile(emptyPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProbeFile(emptyPath); err == nil {
+		t.Fatalf("expected error probing 0-byte png")
+	}
+	if _, _, err := DecodeImage(emptyPath, 0, 0); err == nil {
+		t.Fatalf("expected error decoding 0-byte png")
+	}
+
+	// Non-SVG file with .svg extension rejected
+	badSVG := filepath.Join(dir, "fake.svg")
+	if err := os.WriteFile(badSVG, []byte("not an svg document"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProbeFile(badSVG); !errors.Is(err, ErrUnsupportedFormat) {
+		t.Fatalf("expected ErrUnsupportedFormat for fake svg, got %v", err)
+	}
+
+	// Dimension bomb validation
+	if err := validateImageDimensions(20000, 100); !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("expected ErrImageTooLarge for 20000px edge, got %v", err)
+	}
+	if err := validateImageDimensions(9000, 9000); !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("expected ErrImageTooLarge for 81MP, got %v", err)
+	}
+
+	// Extreme resize target is clamped instead of OOMing
+	src := image.NewNRGBA(image.Rect(0, 0, 32, 16))
+	out := ApplyRotateCropResize(src, DefaultCropRect(), 0, false, ResizeSpec{
+		Mode:  ResizeExact,
+		Width: 99999,
+	})
+	if out.Bounds().Dx() > MaxResizeEdge {
+		t.Fatalf("expected clamped width <= %d, got %d", MaxResizeEdge, out.Bounds().Dx())
+	}
+
+	// WebP native decode & AVIF detach
+	inPath := createTestPNG(t, dir, "src.png", 32, 24)
+	item, err := ProbeFile(inPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fmtTarget := range []ImageFormat{FormatWebP, FormatAVIF} {
+		outDir := filepath.Join(dir, string(fmtTarget))
+		sum, err := ProcessBatch(context.Background(), BatchSpec{
+			Mode:         "compress",
+			Items:        []ImageItem{item},
+			TargetFormat: fmtTarget,
+			Quality:      80,
+			OutDir:       outDir,
+		}, nil)
+		if err != nil || sum.Succeeded != 1 {
+			t.Fatalf("ProcessBatch(%s) failed: err=%v sum=%+v", fmtTarget, err, sum)
+		}
+		decoded, gotFmt, err := DecodeImage(sum.Results[0].OutputPath, 0, 0)
+		if err != nil || gotFmt != fmtTarget || decoded.Bounds().Dx() != 32 || decoded.Bounds().Dy() != 24 {
+			t.Fatalf("DecodeImage(%s) = %v, fmt=%s, err=%v", fmtTarget, decoded, gotFmt, err)
+		}
+	}
+}
+
+func TestProcessBatchDuplicateBasenamesAndAVIFStrip(t *testing.T) {
+	dir := t.TempDir()
+	dirA := filepath.Join(dir, "a")
+	dirB := filepath.Join(dir, "b")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dirB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p1 := createTestPNG(t, dirA, "photo.png", 24, 24)
+	p2 := createTestPNG(t, dirB, "photo.png", 24, 24)
+	it1, err := ProbeFile(p1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	it2, err := ProbeFile(p2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	outDir := filepath.Join(dir, "out")
+	sum, err := ProcessBatch(context.Background(), BatchSpec{
+		Mode:         "compress",
+		Items:        []ImageItem{it1, it2},
+		TargetFormat: FormatJPG,
+		Quality:      85,
+		OutDir:       outDir,
+	}, nil)
+	if err != nil || sum.Succeeded != 2 {
+		t.Fatalf("ProcessBatch duplicate basenames: err=%v sum=%+v", err, sum)
+	}
+	if sum.Results[0].OutputPath == sum.Results[1].OutputPath {
+		t.Fatalf("expected distinct output paths for duplicate basenames, got %q", sum.Results[0].OutputPath)
+	}
+
+	// AVIF in strip_exif mode falls back to raster re-encode cleanly without ErrUnsupportedFormat
+	avifOut := filepath.Join(dir, "avif-src")
+	sumA, err := ProcessBatch(context.Background(), BatchSpec{
+		Mode:         "compress",
+		Items:        []ImageItem{it1},
+		TargetFormat: FormatAVIF,
+		Quality:      80,
+		OutDir:       avifOut,
+	}, nil)
+	if err != nil || sumA.Succeeded != 1 {
+		t.Fatalf("create avif: %v", err)
+	}
+	avifItem, err := ProbeFile(sumA.Results[0].OutputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stripSum, err := ProcessBatch(context.Background(), BatchSpec{
+		Mode:          "strip_exif",
+		Items:         []ImageItem{avifItem},
+		TargetFormat:  FormatOriginal,
+		LosslessStrip: true,
+		OutDir:        filepath.Join(dir, "avif-stripped"),
+	}, nil)
+	if err != nil || stripSum.Succeeded != 1 {
+		t.Fatalf("strip_exif on AVIF failed: err=%v sum=%+v", err, stripSum)
+	}
+
+	// Transparent remove_bg on JPG promotes to PNG
+	jpgPath := filepath.Join(dir, "sample.jpg")
+	img, _, _ := DecodeImage(p1, 0, 0)
+	var jbuf bytes.Buffer
+	if err := EncodeImage(&jbuf, img, FormatJPG, 85); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(jpgPath, jbuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	jpgItem, err := ProbeFile(jpgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bgSum, err := ProcessBatch(context.Background(), BatchSpec{
+		Mode:         "remove_bg",
+		Items:        []ImageItem{jpgItem},
+		TargetFormat: FormatOriginal,
+		BGRemove: BGRemoveSpec{
+			Mode:   BGRemoveCornerFlood,
+			BgFill: "transparent",
+		},
+		OutDir: filepath.Join(dir, "bg-out"),
+	}, nil)
+	if err != nil || bgSum.Succeeded != 1 {
+		t.Fatalf("remove_bg on JPG: err=%v sum=%+v", err, bgSum)
+	}
+	if filepath.Ext(bgSum.Results[0].OutputPath) != ".png" {
+		t.Fatalf("expected transparent remove_bg on JPG to emit .png, got %s", bgSum.Results[0].OutputPath)
+	}
+}
+
+func TestComputeOutputDimensionsParity(t *testing.T) {
+	w, h := ComputeOutputDimensions(1000, 500, 6, 0, true, DefaultCropRect(), ResizeSpec{
+		Mode:  ResizeExact,
+		Width: 250,
+	})
+	if w != 250 || h != 500 {
+		t.Fatalf("single-axis oriented ResizeExact = %dx%d, want 250x500", w, h)
+	}
+	w2, h2 := ComputeOutputDimensions(1000, 500, 1, 0, true, CropRect{X: 0, Y: 0, W: 0.5, H: 0.5}, ResizeSpec{
+		Mode:    ResizePercent,
+		Percent: 50,
+	})
+	if w2 != 250 || h2 != 125 {
+		t.Fatalf("crop+percent = %dx%d, want 250x125", w2, h2)
 	}
 }
