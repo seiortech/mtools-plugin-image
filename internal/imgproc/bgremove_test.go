@@ -5,6 +5,8 @@ import (
 	"errors"
 	"image"
 	"image/color"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -108,6 +110,15 @@ func TestRemoveBackgroundYCbCrAndRGBAFastPaths(t *testing.T) {
 		t.Fatalf("expected straight-alpha R channel > 2.0, got %f", nchw[0])
 	}
 
+	// Verify non-320 dynamic size support in fillU2NetInputNCHW
+	small16 := image.NewNRGBA(image.Rect(0, 0, 16, 16))
+	small16.SetNRGBA(0, 0, color.NRGBA{R: 255, G: 0, B: 0, A: 255})
+	nchw16 := make([]float32, 3*16*16)
+	fillU2NetInputNCHW(small16, nchw16)
+	if nchw16[0] < 2.0 {
+		t.Fatalf("expected 16x16 R channel > 2.0, got %f", nchw16[0])
+	}
+
 	mask := make([]uint8, 4)
 	mask[0], mask[1], mask[2], mask[3] = 255, 255, 0, 0
 	masked, err := applySaliencyMaskBilinear(context.Background(), rgba, mask, 2, 2, 0)
@@ -116,6 +127,71 @@ func TestRemoveBackgroundYCbCrAndRGBAFastPaths(t *testing.T) {
 	}
 	if masked.NRGBAAt(20, 0).A != 255 || masked.NRGBAAt(20, 39).A != 0 {
 		t.Fatalf("unexpected bilinear mask alphas: top=%d bottom=%d", masked.NRGBAAt(20, 0).A, masked.NRGBAAt(20, 39).A)
+	}
+}
+
+func TestRemoveBackgroundAIInvalidModel(t *testing.T) {
+	dir := t.TempDir()
+	badModel := filepath.Join(dir, "u2netp.onnx")
+	if err := os.WriteFile(badModel, []byte("not an onnx model"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dummyRT := filepath.Join(dir, "libonnxruntime.dylib")
+	if err := os.WriteFile(dummyRT, []byte("dummy"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src := createSubjectOnWhite()
+	_, err := RemoveBackgroundAI(context.Background(), src, BGRemoveSpec{
+		ModelPath:   badModel,
+		RuntimePath: dummyRT,
+		Feather:     2,
+	}, "")
+	if !errors.Is(err, ErrInvalidAIModel) {
+		t.Fatalf("expected ErrInvalidAIModel, got %v", err)
+	}
+}
+
+func TestRemoveBackgroundAILiveSmoke(t *testing.T) {
+	if os.Getenv("MTOOLS_LIVE_ONNX_TEST") != "1" {
+		t.Skip("set MTOOLS_LIVE_ONNX_TEST=1 to run live ONNX Runtime inference smoke test")
+	}
+	defer CloseAISession()
+
+	dir := t.TempDir()
+	ctx := context.Background()
+	modelPath, err := FetchAIModel(ctx, dir, ModelFetcherConfig{}, nil)
+	if err != nil {
+		t.Fatalf("FetchAIModel: %v", err)
+	}
+	rtPath, err := FetchONNXRuntime(ctx, dir, ModelFetcherConfig{}, nil)
+	if err != nil {
+		t.Fatalf("FetchONNXRuntime: %v", err)
+	}
+
+	src := createSubjectOnWhite()
+	out, err := RemoveBackgroundAI(ctx, src, BGRemoveSpec{
+		ModelPath:   modelPath,
+		RuntimePath: rtPath,
+		Feather:     2,
+	}, dir)
+	if err != nil {
+		t.Fatalf("RemoveBackgroundAI live inference failed: %v", err)
+	}
+	if out.Bounds().Dx() != src.Bounds().Dx() || out.Bounds().Dy() != src.Bounds().Dy() {
+		t.Fatalf("unexpected output bounds: %v", out.Bounds())
+	}
+	minA, maxA := uint8(255), uint8(0)
+	for i := 3; i < len(out.Pix); i += 4 {
+		a := out.Pix[i]
+		if a < minA {
+			minA = a
+		}
+		if a > maxA {
+			maxA = a
+		}
+	}
+	if minA >= maxA {
+		t.Fatalf("expected non-uniform alpha mask from live U2-Net inference, got minA=%d maxA=%d", minA, maxA)
 	}
 }
 

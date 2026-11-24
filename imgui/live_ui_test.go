@@ -346,6 +346,57 @@ func TestLiveUISettingsReloadClearsCustomPathsAndPartialAIBanner(t *testing.T) {
 	}
 }
 
+func TestLiveUIAIPreviewInvalidModel(t *testing.T) {
+	dir := t.TempDir()
+	p := writeTinyPNG(t, dir, "ai.png")
+	item, err := imgproc.ProbeFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badModel := filepath.Join(dir, "bad.onnx")
+	if err := os.WriteFile(badModel, []byte("not-onnx"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dummyRT := filepath.Join(dir, "libonnxruntime.dylib")
+	if err := os.WriteFile(dummyRT, []byte("dummy"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	res := executePreviewJob(context.Background(), previewJobSnapshot{
+		item:            item,
+		activeTab:       "remove_bg",
+		bgMode:          imgproc.BGRemoveAISubject,
+		bgFill:          "transparent",
+		dataDir:         dir,
+		sharedToolsDir:  dir,
+		customModelPath: badModel,
+		customRTPath:    dummyRT,
+		removeBGLabel:   "Remove Background",
+	})
+	if !res.reuseBeforeForAfter || res.afterSummary != "Invalid AI model" {
+		t.Fatalf("expected Invalid AI model summary, got %+v", res)
+	}
+
+	live, err := NewLiveUI(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = live.Close(context.Background()) }()
+
+	live.mu.Lock()
+	live.items = append(live.items, item)
+	live.selectedIdx = 0
+	live.afterSummary = strings.Repeat("err\n\t\x00", 80)
+	live.fullscreenOpen = true
+	live.rev++
+	tree := live.buildTreeLocked()
+	live.mu.Unlock()
+
+	if err := tree.Validate(); err != nil {
+		t.Fatalf("tree.Validate failed with unsanitized afterSummary: %v", err)
+	}
+}
+
 func findLiveNodeByID(n pluginapi.UINode, id string) *pluginapi.UINode {
 	if n.ID == id {
 		return &n

@@ -41,6 +41,7 @@ var (
 	ErrInvalidDimensions = errors.New("invalid target dimensions")
 	ErrTargetUnreachable = errors.New("cannot reach target file size")
 	ErrMissingAIModel    = errors.New("AI background removal model not installed")
+	ErrInvalidAIModel    = errors.New("invalid or incompatible ONNX model")
 	ErrDownloadFailed    = errors.New("model download failed")
 	ErrChecksumMismatch  = errors.New("downloaded model checksum mismatch")
 	ErrInvalidOutputDir  = errors.New("invalid output directory")

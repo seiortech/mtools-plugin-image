@@ -314,7 +314,7 @@ func (u *LiveUI) buildPreviewPaneLocked() pluginapi.UINode {
 				Grow:       true,
 			}),
 			liveNode("preview.after.meta", pluginapi.UINodeText, pluginapi.UITextProps{
-				Text:        u.afterSummary,
+				Text:        safeUIText(u.afterSummary, 256),
 				FontSize:    11,
 				Variant:     "muted",
 				TabularNums: true,
@@ -769,7 +769,7 @@ func (u *LiveUI) buildFullscreenAfterCardLocked() pluginapi.UINode {
 				SingleLine: true,
 			}),
 			liveNode("fullscreen.after.meta", pluginapi.UINodeText, pluginapi.UITextProps{
-				Text:        u.afterSummary,
+				Text:        safeUIText(u.afterSummary, 256),
 				FontSize:    11,
 				Variant:     "muted",
 				TabularNums: true,

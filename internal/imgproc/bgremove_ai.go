@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"os"
 	"sync"
 
 	"github.com/amikos-tech/pure-onnx/ort"
@@ -17,6 +18,8 @@ var (
 	ortInitMu    sync.Mutex
 	ortInitReady bool
 	ortInitPath  string
+	ortInitSize  int64
+	ortInitMod   int64
 
 	u2netMu    sync.Mutex
 	u2netCache *u2netCachedSession
@@ -24,7 +27,12 @@ var (
 
 type u2netCachedSession struct {
 	modelPath   string
+	modelSize   int64
+	modelMod    int64
 	runtimePath string
+	runtimeSize int64
+	runtimeMod  int64
+	ioSpec      onnxModelIOSpec
 	inData      []float32
 	outData     []float32
 	inTensor    *ort.Tensor[float32]
@@ -60,13 +68,13 @@ func CloseAISession() {
 	}
 }
 
-func ensureORTLocked(runtimePath string) error {
+func ensureORTLocked(runtimePath string, runtimeSize, runtimeMod int64) error {
 	ortInitMu.Lock()
 	defer ortInitMu.Unlock()
-	if ortInitReady && (ortInitPath == runtimePath || runtimePath == "") {
+	if ortInitReady && (runtimePath == "" || (ortInitPath == runtimePath && ortInitSize == runtimeSize && ortInitMod == runtimeMod)) {
 		return nil
 	}
-	if ortInitReady && ortInitPath != runtimePath {
+	if ortInitReady {
 		if u2netCache != nil {
 			u2netCache.destroy()
 			u2netCache = nil
@@ -74,6 +82,8 @@ func ensureORTLocked(runtimePath string) error {
 		_ = ort.DestroyEnvironment()
 		ortInitReady = false
 		ortInitPath = ""
+		ortInitSize = 0
+		ortInitMod = 0
 	}
 	if err := ort.SetSharedLibraryPath(runtimePath); err != nil {
 		return err
@@ -83,11 +93,40 @@ func ensureORTLocked(runtimePath string) error {
 	}
 	ortInitReady = true
 	ortInitPath = runtimePath
+	ortInitSize = runtimeSize
+	ortInitMod = runtimeMod
 	return nil
 }
 
-func getOrOpenU2NetSessionLocked(modelPath, runtimePath string) (*u2netCachedSession, error) {
-	if u2netCache != nil && u2netCache.modelPath == modelPath && u2netCache.runtimePath == runtimePath {
+func resolveAIModelIO(modelPath string, modelSize, modelMod int64, runtimePath string, runtimeSize, runtimeMod int64) (onnxModelIOSpec, error) {
+	u2netMu.Lock()
+	if u2netCache != nil &&
+		u2netCache.modelPath == modelPath &&
+		u2netCache.modelSize == modelSize &&
+		u2netCache.modelMod == modelMod &&
+		u2netCache.runtimePath == runtimePath &&
+		u2netCache.runtimeSize == runtimeSize &&
+		u2netCache.runtimeMod == runtimeMod {
+		spec := u2netCache.ioSpec
+		u2netMu.Unlock()
+		return spec, nil
+	}
+	u2netMu.Unlock()
+	return inspectONNXModelIO(modelPath)
+}
+
+func getOrOpenU2NetSessionLocked(
+	modelPath string, modelSize, modelMod int64,
+	runtimePath string, runtimeSize, runtimeMod int64,
+	ioSpec onnxModelIOSpec,
+) (*u2netCachedSession, error) {
+	if u2netCache != nil &&
+		u2netCache.modelPath == modelPath &&
+		u2netCache.modelSize == modelSize &&
+		u2netCache.modelMod == modelMod &&
+		u2netCache.runtimePath == runtimePath &&
+		u2netCache.runtimeSize == runtimeSize &&
+		u2netCache.runtimeMod == runtimeMod {
 		return u2netCache, nil
 	}
 	if u2netCache != nil {
@@ -95,18 +134,22 @@ func getOrOpenU2NetSessionLocked(modelPath, runtimePath string) (*u2netCachedSes
 		u2netCache = nil
 	}
 
-	inData := make([]float32, 1*3*u2netSize*u2netSize)
-	inTensor, err := ort.NewTensor(ort.NewShape(1, 3, u2netSize, u2netSize), inData)
+	inData := make([]float32, 1*3*ioSpec.InputH*ioSpec.InputW)
+	inTensor, err := ort.NewTensor(ort.NewShape(1, 3, int64(ioSpec.InputH), int64(ioSpec.InputW)), inData)
 	if err != nil {
 		return nil, err
 	}
-	outData := make([]float32, u2netSize*u2netSize)
-	outTensor, err := ort.NewTensor(ort.NewShape(1, 1, u2netSize, u2netSize), outData)
+	outData := make([]float32, ioSpec.OutputH*ioSpec.OutputW)
+	outShape := ort.NewShape(1, 1, int64(ioSpec.OutputH), int64(ioSpec.OutputW))
+	if ioSpec.OutputRank == 3 {
+		outShape = ort.NewShape(1, int64(ioSpec.OutputH), int64(ioSpec.OutputW))
+	}
+	outTensor, err := ort.NewTensor(outShape, outData)
 	if err != nil {
 		_ = inTensor.Destroy()
 		return nil, err
 	}
-	sess, err := openU2NetSession(modelPath, inTensor, outTensor)
+	sess, err := openU2NetSession(modelPath, ioSpec, inTensor, outTensor)
 	if err != nil {
 		_ = outTensor.Destroy()
 		_ = inTensor.Destroy()
@@ -114,7 +157,12 @@ func getOrOpenU2NetSessionLocked(modelPath, runtimePath string) (*u2netCachedSes
 	}
 	u2netCache = &u2netCachedSession{
 		modelPath:   modelPath,
+		modelSize:   modelSize,
+		modelMod:    modelMod,
 		runtimePath: runtimePath,
+		runtimeSize: runtimeSize,
+		runtimeMod:  runtimeMod,
+		ioSpec:      ioSpec,
 		inData:      inData,
 		outData:     outData,
 		inTensor:    inTensor,
@@ -128,14 +176,18 @@ func getOrOpenU2NetSessionLocked(modelPath, runtimePath string) (*u2netCachedSes
 func fillU2NetInputNCHW(resized *image.NRGBA, nchw []float32) {
 	mean := [3]float32{0.485, 0.456, 0.406}
 	std := [3]float32{0.229, 0.224, 0.225}
-	const plane = u2netSize * u2netSize
+	rb := resized.Bounds()
+	w, h := rb.Dx(), rb.Dy()
+	plane := w * h
+	if w <= 0 || h <= 0 || len(nchw) < 3*plane {
+		return
+	}
 	const inv255 = float32(1.0 / 255.0)
 
-	rb := resized.Bounds()
-	for y := 0; y < u2netSize; y++ {
+	for y := 0; y < h; y++ {
 		rowOff := (rb.Min.Y + y - resized.Rect.Min.Y) * resized.Stride
-		rowBase := y * u2netSize
-		for x := 0; x < u2netSize; x++ {
+		rowBase := y * w
+		for x := 0; x < w; x++ {
 			off := rowOff + (rb.Min.X+x-resized.Rect.Min.X)*4
 			idx := rowBase + x
 			nchw[idx] = (float32(resized.Pix[off])*inv255 - mean[0]) / std[0]
@@ -214,36 +266,65 @@ func RemoveBackgroundAI(ctx context.Context, src image.Image, spec BGRemoveSpec,
 	if err != nil {
 		return nil, err
 	}
+	modelSt, err := os.Stat(modelPath)
+	if err != nil {
+		return nil, ErrMissingAIModel
+	}
+	runtimeSt, err := os.Stat(runtimePath)
+	if err != nil {
+		return nil, ErrMissingAIModel
+	}
+	modelSize, modelMod := modelSt.Size(), modelSt.ModTime().UnixNano()
+	runtimeSize, runtimeMod := runtimeSt.Size(), runtimeSt.ModTime().UnixNano()
+
+	ioSpec, err := resolveAIModelIO(modelPath, modelSize, modelMod, runtimePath, runtimeSize, runtimeMod)
+	if err != nil {
+		return nil, err
+	}
 
 	b := src.Bounds()
 	var resized *image.NRGBA
-	if b.Dx() == u2netSize && b.Dy() == u2netSize {
+	if b.Dx() == ioSpec.InputW && b.Dy() == ioSpec.InputH {
 		resized = imageToNRGBACopy(src)
 	} else {
-		resized = imaging.Resize(src, u2netSize, u2netSize, imaging.Linear)
+		resized = imaging.Resize(src, ioSpec.InputW, ioSpec.InputH, imaging.Linear)
 	}
 
-	mask320 := make([]uint8, u2netSize*u2netSize)
+	mask := make([]uint8, ioSpec.OutputW*ioSpec.OutputH)
 
 	u2netMu.Lock()
-	if err := ensureORTLocked(runtimePath); err != nil {
+	if err := ensureORTLocked(runtimePath, runtimeSize, runtimeMod); err != nil {
 		u2netMu.Unlock()
 		return nil, fmt.Errorf("init ONNX runtime: %w", err)
 	}
-	cached, err := getOrOpenU2NetSessionLocked(modelPath, runtimePath)
+	cached, err := getOrOpenU2NetSessionLocked(modelPath, modelSize, modelMod, runtimePath, runtimeSize, runtimeMod, ioSpec)
 	if err != nil {
 		u2netMu.Unlock()
 		return nil, err
 	}
 	fillU2NetInputNCHW(resized, cached.inData)
 	if err := cached.sess.Run(); err != nil {
+		if u2netCache == cached {
+			u2netCache.destroy()
+			u2netCache = nil
+		}
 		u2netMu.Unlock()
 		return nil, fmt.Errorf("ONNX inference: %w", err)
 	}
 	outData := cached.outData
 	if len(outData) > 0 {
-		minV, maxV := outData[0], outData[0]
+		var minV, maxV float32
+		hasFinite := false
 		for _, v := range outData {
+			f64 := float64(v)
+			if math.IsNaN(f64) || math.IsInf(f64, 0) {
+				continue
+			}
+			if !hasFinite {
+				minV, maxV = v, v
+				hasFinite = true
+				continue
+			}
 			if v < minV {
 				minV = v
 			}
@@ -251,18 +332,25 @@ func RemoveBackgroundAI(ctx context.Context, src image.Image, spec BGRemoveSpec,
 				maxV = v
 			}
 		}
-		span := maxV - minV
-		if span < 1e-6 {
-			span = 1
-		}
-		for i, v := range outData {
-			norm := float64(v-minV) / float64(span)
-			if norm < 0 {
-				norm = 0
-			} else if norm > 1 {
-				norm = 1
+		if hasFinite {
+			span := maxV - minV
+			if span < 1e-6 {
+				span = 1
 			}
-			mask320[i] = uint8(math.Round(norm * 255))
+			for i, v := range outData {
+				f64 := float64(v)
+				if math.IsNaN(f64) || math.IsInf(f64, 0) {
+					mask[i] = 0
+					continue
+				}
+				norm := float64(v-minV) / float64(span)
+				if norm < 0 {
+					norm = 0
+				} else if norm > 1 {
+					norm = 1
+				}
+				mask[i] = uint8(math.Round(norm * 255))
+			}
 		}
 	}
 	u2netMu.Unlock()
@@ -271,29 +359,20 @@ func RemoveBackgroundAI(ctx context.Context, src image.Image, spec BGRemoveSpec,
 		return nil, err
 	}
 
-	return applySaliencyMaskBilinear(ctx, src, mask320, u2netSize, u2netSize, spec.Feather)
+	return applySaliencyMaskBilinear(ctx, src, mask, ioSpec.OutputW, ioSpec.OutputH, spec.Feather)
 }
 
-func openU2NetSession(modelPath string, inTensor, outTensor ort.Value) (*ort.AdvancedSession, error) {
-	candidates := [][2]string{
-		{"input.1", "d0"},
-		{"input", "output"},
-		{"input.1", "1959"},
+func openU2NetSession(modelPath string, ioSpec onnxModelIOSpec, inTensor, outTensor ort.Value) (*ort.AdvancedSession, error) {
+	sess, err := ort.NewAdvancedSession(
+		modelPath,
+		[]string{ioSpec.InputName},
+		[]string{ioSpec.OutputName},
+		[]ort.Value{inTensor},
+		[]ort.Value{outTensor},
+		nil,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("open U2-Net session: %w", err)
 	}
-	var lastErr error
-	for _, pair := range candidates {
-		sess, err := ort.NewAdvancedSession(
-			modelPath,
-			[]string{pair[0]},
-			[]string{pair[1]},
-			[]ort.Value{inTensor},
-			[]ort.Value{outTensor},
-			nil,
-		)
-		if err == nil {
-			return sess, nil
-		}
-		lastErr = err
-	}
-	return nil, fmt.Errorf("open U2-Net session: %w", lastErr)
+	return sess, nil
 }

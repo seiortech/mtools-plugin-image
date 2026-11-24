@@ -2441,6 +2441,11 @@ func executePreviewJob(ctx context.Context, snap previewJobSnapshot) previewJobR
 					out.afterSummary = "AI Model Required"
 					return out
 				}
+				if errors.Is(err, imgproc.ErrInvalidAIModel) {
+					out.reuseBeforeForAfter = true
+					out.afterSummary = "Invalid AI model"
+					return out
+				}
 				if ctx.Err() != nil {
 					return out
 				}
