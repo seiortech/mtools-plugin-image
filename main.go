@@ -68,6 +68,32 @@ func (s *imageServer) Inspect(ctx context.Context, params pluginapi.InspectParam
 		helper.Message = fmt.Sprintf("ONNX Runtime (%s) found; AI Model (u2netp.onnx) not installed.", filepath.Base(rtPath))
 	}
 
+	inpaintModelPath, _ := imgproc.ResolveInpaintModelComponentsIn(
+		params.SharedToolsDir(),
+		dataDir,
+		params.Settings["inpaint_model_path"],
+		params.Settings["onnx_runtime_path"],
+	)
+	inpaintHelper := pluginapi.HelperStatus{
+		Found:   inpaintModelPath != "" && rtPath != "",
+		Path:    inpaintModelPath,
+		Message: "Pure-Go object removal ready; AI Inpaint ONNX model and ONNX Runtime not installed.",
+	}
+	switch {
+	case inpaintModelPath != "" && rtPath != "":
+		inpaintHelper.Message = fmt.Sprintf("AI Inpaint (%s) + Runtime (%s) ready.", filepath.Base(inpaintModelPath), filepath.Base(rtPath))
+	case inpaintModelPath != "":
+		inpaintHelper.Message = fmt.Sprintf("AI Inpaint (%s) found; ONNX Runtime library not installed.", filepath.Base(inpaintModelPath))
+	case rtPath != "":
+		inpaintHelper.Path = rtPath
+		inpaintHelper.Message = fmt.Sprintf("ONNX Runtime (%s) found; AI Inpaint model not installed.", filepath.Base(rtPath))
+	}
+
+	helpers := map[string]pluginapi.HelperStatus{
+		"u2net":   helper,
+		"inpaint": inpaintHelper,
+	}
+
 	if files := resolveInputFiles(params.Inputs); len(files) > 0 {
 		var metaLines []string
 		for _, f := range files {
@@ -87,13 +113,13 @@ func (s *imageServer) Inspect(ctx context.Context, params pluginapi.InspectParam
 				Title: fmt.Sprintf("%d image(s) selected", len(files)),
 				Meta:  metaLines,
 			},
-			HelperStatus: map[string]pluginapi.HelperStatus{"u2net": helper},
+			HelperStatus: helpers,
 		}, nil
 	}
 
 	return pluginapi.InspectResult{
-		HelperStatus: map[string]pluginapi.HelperStatus{"u2net": helper},
-		Logs:         []string{helper.Message},
+		HelperStatus: helpers,
+		Logs:         []string{helper.Message, inpaintHelper.Message},
 	}, nil
 }
 
@@ -162,7 +188,53 @@ func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit 
 			Summary: "ONNX Runtime installed at " + rtPath,
 		}, nil
 
-	case "compress", "resize_crop", "strip_exif", "remove_bg":
+	case "fetch_inpaint_model", "fetch_inpaint_model_lama":
+		variant := imgproc.InpaintPresetMIGAN
+		if params.Action == "fetch_inpaint_model_lama" {
+			variant = imgproc.InpaintPresetLaMa
+		}
+		pluginapi.LoggerFromContext(ctx).Info("fetching inpaint model", "variant", string(variant))
+		_ = emit(pluginapi.Progress{
+			JobID:   params.JobID,
+			Done:    0,
+			Total:   100,
+			Unit:    "%",
+			Message: "Preparing AI Inpaint model download...",
+		})
+		modelPath, rtPath, err := imgproc.FetchInpaintModelAndRuntimePaths(
+			ctx,
+			params.SharedToolsDir(),
+			dataDir,
+			strings.TrimSpace(params.Settings["inpaint_model_path"]),
+			strings.TrimSpace(params.Settings["onnx_runtime_path"]),
+			variant,
+			imgproc.ModelFetcherConfig{},
+			func(done, total float64, stage string) {
+				pct := 0.0
+				if total > 0 {
+					pct = done / total * 100
+				}
+				_ = emit(pluginapi.Progress{
+					JobID:   params.JobID,
+					Done:    pct,
+					Total:   100,
+					Unit:    "%",
+					Message: stage,
+				})
+			},
+		)
+		if err != nil {
+			pluginapi.LoggerFromContext(ctx).Error("inpaint model fetch failed", "variant", string(variant), "error", err.Error())
+			return pluginapi.RunResult{JobID: params.JobID}, err
+		}
+		pluginapi.LoggerFromContext(ctx).Info("inpaint model ready", "variant", string(variant), "model", filepath.Base(modelPath))
+		return pluginapi.RunResult{
+			JobID:   params.JobID,
+			Outputs: []string{modelPath, rtPath},
+			Summary: "AI Inpaint model ready at " + modelPath,
+		}, nil
+
+	case "compress", "resize_crop", "strip_exif", "remove_bg", "edit":
 		files := resolveInputFiles(params.Inputs)
 		if len(files) == 0 {
 			return pluginapi.RunResult{JobID: params.JobID}, imgproc.ErrEmptyInput
@@ -233,6 +305,12 @@ func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit 
 				KeyB:           255,
 				BgFill:         "transparent",
 				ModelPath:      strings.TrimSpace(params.Settings["ai_model_path"]),
+				RuntimePath:    strings.TrimSpace(params.Settings["onnx_runtime_path"]),
+				DataDir:        dataDir,
+				SharedToolsDir: params.SharedToolsDir(),
+			},
+			EditAI: imgproc.InpaintAISpec{
+				ModelPath:      strings.TrimSpace(params.Settings["inpaint_model_path"]),
 				RuntimePath:    strings.TrimSpace(params.Settings["onnx_runtime_path"]),
 				DataDir:        dataDir,
 				SharedToolsDir: params.SharedToolsDir(),

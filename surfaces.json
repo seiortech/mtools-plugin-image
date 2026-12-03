@@ -32,6 +32,12 @@
           "label": "Remove BG",
           "fields": ["input_files", "bg_mode", "tolerance", "format", "output_dir"],
           "action": "remove_bg"
+        },
+        {
+          "id": "edit",
+          "label": "Edit & Erase",
+          "fields": ["input_files", "output_dir"],
+          "action": "edit"
         }
       ],
       "fields": [
@@ -162,8 +168,23 @@
           "inputs": ["input_files", "bg_mode", "tolerance", "format", "output_dir"]
         },
         {
+          "id": "edit",
+          "label": "Edit & Erase",
+          "inputs": ["input_files", "output_dir"]
+        },
+        {
           "id": "fetch_ai_model",
           "label": "Download AI Model",
+          "inputs": ["output_dir"]
+        },
+        {
+          "id": "fetch_inpaint_model",
+          "label": "Download AI Inpaint Model (MI-GAN)",
+          "inputs": ["output_dir"]
+        },
+        {
+          "id": "fetch_inpaint_model_lama",
+          "label": "Download AI Inpaint Model (LaMa)",
           "inputs": ["output_dir"]
         },
         {
@@ -178,6 +199,12 @@
           "name": "U2-Net AI Model",
           "description": "Optional ONNX model (~4.7 MB) and ONNX Runtime for AI subject background removal.",
           "install_url": "https://github.com/danielgatis/rembg"
+        },
+        {
+          "id": "inpaint",
+          "name": "AI Inpaint Model (MI-GAN / LaMa)",
+          "description": "Optional ONNX model (~13-208 MB) and ONNX Runtime for AI object removal in Edit & Erase.",
+          "install_url": "https://huggingface.co/lxfater/inpaint-web"
         }
       ],
       "settings": [
@@ -200,6 +227,19 @@
             "id": "fetch_ai_model",
             "label": "Download AI Model",
             "description": "Download u2netp.onnx (~4.7 MB) into Shared Tools (or a chosen folder)."
+          }
+        },
+        {
+          "id": "inpaint_model_path",
+          "kind": "file",
+          "label": "AI Inpaint Model Path (.onnx)",
+          "description": "Custom MI-GAN or LaMa ONNX inpaint model path. Leave empty to use auto-downloaded model.",
+          "placeholder": "migan.onnx",
+          "default": "",
+          "action": {
+            "id": "fetch_inpaint_model",
+            "label": "Download AI Inpaint Model",
+            "description": "Download MI-GAN ONNX model into Shared Tools (or a chosen folder)."
           }
         },
         {

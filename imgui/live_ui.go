@@ -347,9 +347,62 @@ type LiveUI struct {
 	bgMode          imgproc.BGRemoveMode
 	bgTolerance     int
 	bgFeather       int
-	bgFill          string // "transparent", "white", "sage"
+	bgFill          string // "transparent", "white", "sage", "solid", "gradient", "image"
+	bgColorHex      string
+	bgGradHex2      string
+	bgGradAngle     int
+	bgImagePath     string
+	bgImageBlur     int
 	customModelPath string
 	customRTPath    string
+
+	// Edit & Erase Studio state
+	editTool               string
+	editCompare            bool
+	editHoldOriginal       bool
+	editColorHex           string
+	editColorInput         string
+	editColorErr           string
+	editColor2Hex          string
+	editGradAngle          int
+	editBgImagePath        string
+	editBgBlur             int
+	editEyedropper         bool
+	editBrushSize          int
+	editOpacity            int
+	editBrushMode          imgproc.BrushMode
+	editInpaintEngine      imgproc.InpaintEngine
+	editAutoFillLoops      bool
+	editAutoErase          bool
+	editMaskEraser         bool
+	pendingMaskStrokes     []imgproc.MaskStroke
+	inpaintModelFound      bool
+	inpaintRuntimeFound    bool
+	inpaintModelReady      bool
+	downloadingInpaint     bool
+	customInpaintModelPath string
+	inpaintPreset          imgproc.InpaintModelPreset
+	inpaintDownloadCancel  context.CancelFunc
+	editFillMode           string
+	editFillTolerance      int
+	editFillErase          bool
+	editRedactMode         imgproc.RedactMode
+	editRedactRegion       string
+	editRedactStrength     int
+	editShapeKind          imgproc.ShapeKind
+	editShapeStroke        int
+	editShapeFilled        bool
+	editClonePicking       bool
+	editCloneSrc           *imgproc.PointNorm
+	editTextSelectedID     string
+	editTextDraft          string
+	editTextFont           imgproc.FontStyle
+	editTextSize           int
+	editTextHasBox         bool
+	editTextBoxHex         string
+	editTextOutline        bool
+	editOpSeq              uint64
+	paletteAsset           string
 
 	// Output & Job state
 	outDir             string
@@ -374,7 +427,7 @@ func NewLiveUI(dataDir string) (*LiveUI, error) {
 		return nil, fmt.Errorf("load locales: %w", err)
 	}
 	sCtx, sCancel := context.WithCancel(context.Background())
-	return &LiveUI{
+	u := &LiveUI{
 		catalog:        cat,
 		lang:           i18n.LangEN,
 		dataDir:        dataDir,
@@ -410,8 +463,13 @@ func NewLiveUI(dataDir string) (*LiveUI, error) {
 		bgTolerance:    24,
 		bgFeather:      2,
 		bgFill:         "transparent",
+		bgColorHex:     "#FFFFFF",
+		bgGradHex2:     "#4A5D45",
+		bgGradAngle:    45,
 		suffix:         "_out",
-	}, nil
+	}
+	u.initEditDefaults()
+	return u, nil
 }
 
 // Close cancels all active workers/jobs, removes managed temporary assets, and releases ONNX sessions.
@@ -431,6 +489,7 @@ func (u *LiveUI) Close(ctx context.Context) error {
 		u.thumbCancel,
 		u.cancelJob,
 		u.downloadCancel,
+		u.inpaintDownloadCancel,
 		u.probeCancel,
 		u.sessionCancel,
 	} {
@@ -442,6 +501,7 @@ func (u *LiveUI) Close(ctx context.Context) error {
 	u.thumbCancel = nil
 	u.cancelJob = nil
 	u.downloadCancel = nil
+	u.inpaintDownloadCancel = nil
 	u.probeCancel = nil
 
 	var assetsDir string
@@ -453,6 +513,10 @@ func (u *LiveUI) Close(ctx context.Context) error {
 	if u.afterSlotFile != "" {
 		toRemove = append(toRemove, u.afterSlotFile)
 		u.afterSlotFile = ""
+	}
+	if u.paletteAsset != "" {
+		toRemove = append(toRemove, u.paletteAsset)
+		u.paletteAsset = ""
 	}
 	u.previewLRU.Clear()
 	u.mu.Unlock()
@@ -536,6 +600,8 @@ func (u *LiveUI) Open(ctx context.Context, params pluginapi.UIOpenParams, sessio
 	u.initViewportLocked(params.Viewport)
 	u.applySettingsLocked(params.Settings)
 	u.refreshAIStatusLocked()
+	u.refreshInpaintAIStatusLocked()
+	u.ensurePaletteAssetLocked(session)
 	u.syncSelectedPreviewFromCacheLocked()
 	u.rev++
 	return u.buildTreeLocked(), nil
@@ -565,6 +631,8 @@ func (u *LiveUI) OpenWithFiles(ctx context.Context, params pluginapi.UIOpenParam
 	u.initViewportLocked(params.Viewport)
 	u.applySettingsLocked(params.Settings)
 	u.refreshAIStatusLocked()
+	u.refreshInpaintAIStatusLocked()
+	u.ensurePaletteAssetLocked(session)
 	if len(files) > 0 {
 		u.addPathsLocked(files)
 	}
@@ -605,6 +673,9 @@ func (u *LiveUI) applySettingsLocked(settings map[string]string) {
 	if v, ok := settings["onnx_runtime_path"]; ok {
 		u.customRTPath = strings.TrimSpace(v)
 	}
+	if v, ok := settings["inpaint_model_path"]; ok {
+		u.customInpaintModelPath = strings.TrimSpace(v)
+	}
 	if v := strings.TrimSpace(settings["default_quality"]); v != "" {
 		if q, err := strconv.Atoi(v); err == nil && q >= 10 && q <= 100 {
 			u.quality = q
@@ -641,6 +712,10 @@ func (u *LiveUI) reloadSettingsFromDiskLocked(session *pluginapi.UISession) {
 	u.lastSettings = merged
 	u.applySettingsLocked(merged)
 	u.refreshAIStatusLocked()
+	u.refreshInpaintAIStatusLocked()
+	if session != nil && merged[pluginapi.SettingLogLevel] != "" {
+		session.SetLogLevel(merged[pluginapi.SettingLogLevel])
+	}
 }
 
 // Event processes user interactions and triggers re-renders via session.Render.
@@ -704,6 +779,43 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 	case "root.col":
 		if event.Kind == pluginapi.UIEventShortcut {
 			switch event.Value {
+			case "Cmd+Z", "Ctrl+Z":
+				if u.activeTab == "edit" {
+					_, shouldRender, previewDelay = u.handleEditEventLocked(pluginapi.UIEvent{Node: "btn.edit_undo", Kind: pluginapi.UIEventClick}, session)
+				} else {
+					shouldRender = false
+				}
+			case "Cmd+Shift+Z", "Ctrl+Y":
+				if u.activeTab == "edit" {
+					_, shouldRender, previewDelay = u.handleEditEventLocked(pluginapi.UIEvent{Node: "btn.edit_redo", Kind: pluginapi.UIEventClick}, session)
+				} else {
+					shouldRender = false
+				}
+			case "[":
+				if u.activeTab == "edit" {
+					u.editBrushSize = max(4, u.editBrushSize-8)
+				} else {
+					shouldRender = false
+				}
+			case "]":
+				if u.activeTab == "edit" {
+					u.editBrushSize = min(128, u.editBrushSize+8)
+				} else {
+					shouldRender = false
+				}
+			case "Enter":
+				if u.activeTab == "edit" && u.editTool == "eraser" && len(u.pendingMaskStrokes) > 0 {
+					_, shouldRender, previewDelay = u.handleEditEventLocked(pluginapi.UIEvent{Node: "btn.edit_erase_apply", Kind: pluginapi.UIEventClick}, session)
+				} else {
+					shouldRender = false
+				}
+			case "c", "C":
+				if u.activeTab == "edit" {
+					u.editCompare = !u.editCompare
+					u.recalcPreviewDisplayBoundsLocked()
+				} else {
+					shouldRender = false
+				}
 			case "ArrowLeft":
 				if u.stepSelectedLocked(-1) {
 					u.scheduleThumbsLocked(session)
@@ -883,7 +995,7 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 
 	case "tab.mode":
 		switch event.Value {
-		case "compress", "resize_crop", "strip_exif", "remove_bg":
+		case "compress", "resize_crop", "strip_exif", "remove_bg", "edit":
 			u.activeTab = event.Value
 			u.syncSelectedPreviewFromCacheLocked()
 			previewDelay = 15 * time.Millisecond
@@ -1317,8 +1429,47 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 		}
 	case "bg.fill":
 		switch event.Value {
-		case "transparent", "white", "sage":
+		case "transparent", "white", "sage", "solid", "gradient", "image":
 			u.bgFill = event.Value
+			u.syncSelectedPreviewFromCacheLocked()
+			previewDelay = 15 * time.Millisecond
+		}
+	case "bg.color_hex":
+		hex := strings.TrimSpace(event.Value)
+		if _, err := imgproc.ParseHexColor(hex); err == nil {
+			u.bgColorHex = strings.ToUpper(hex)
+			u.errorMsg = ""
+			u.syncSelectedPreviewFromCacheLocked()
+			previewDelay = 15 * time.Millisecond
+		} else if hex == "" {
+			u.bgColorHex = "#E4EBE2"
+		}
+	case "bg.grad_hex2":
+		hex := strings.TrimSpace(event.Value)
+		if _, err := imgproc.ParseHexColor(hex); err == nil {
+			u.bgGradHex2 = strings.ToUpper(hex)
+			u.errorMsg = ""
+			u.syncSelectedPreviewFromCacheLocked()
+			previewDelay = 15 * time.Millisecond
+		} else if hex == "" {
+			u.bgGradHex2 = "#6B8064"
+		}
+	case "bg.grad_angle":
+		if v, err := strconv.Atoi(strings.TrimSpace(event.Value)); err == nil {
+			u.bgGradAngle = ((v % 360) + 360) % 360
+			u.syncSelectedPreviewFromCacheLocked()
+			previewDelay = 15 * time.Millisecond
+		}
+	case "bg.image_pick":
+		if p := strings.TrimSpace(event.Value); p != "" {
+			u.bgImagePath = p
+			u.bgFill = "image"
+			u.syncSelectedPreviewFromCacheLocked()
+			previewDelay = 15 * time.Millisecond
+		}
+	case "slider.bg_blur":
+		if v, err := strconv.ParseFloat(event.Value, 64); err == nil {
+			u.bgImageBlur = clampInt(int(math.Round(v)), 0, 40)
 			u.syncSelectedPreviewFromCacheLocked()
 			previewDelay = 15 * time.Millisecond
 		}
@@ -1392,13 +1543,18 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 		}
 
 	default:
-		var dynamicChanged bool
-		var rmAssets []string
-		shouldRender, dynamicChanged, rmAssets = u.handleDynamicQueueEventLocked(event)
-		toRemoveAssets = append(toRemoveAssets, rmAssets...)
-		if dynamicChanged {
-			u.scheduleThumbsLocked(session)
-			previewDelay = 15 * time.Millisecond
+		if handled, editRender, editPreviewDelay := u.handleEditEventLocked(event, session); handled {
+			shouldRender = editRender
+			previewDelay = editPreviewDelay
+		} else {
+			var dynamicChanged bool
+			var rmAssets []string
+			shouldRender, dynamicChanged, rmAssets = u.handleDynamicQueueEventLocked(event)
+			toRemoveAssets = append(toRemoveAssets, rmAssets...)
+			if dynamicChanged {
+				u.scheduleThumbsLocked(session)
+				previewDelay = 15 * time.Millisecond
+			}
 		}
 	}
 
@@ -1786,6 +1942,9 @@ func (u *LiveUI) previewCardBoxLocked() (float64, float64) {
 		z = 1.0
 	}
 	baseW := max(220.0, (sw-32-16-56)/2.0)
+	if u.activeTab == "edit" && !u.editCompare {
+		baseW = max(320.0, sw-32-16-40)
+	}
 	baseH := max(220.0, sh-32-28-26-12-46)
 	return clampFloat(baseW*z, 180, 1400), clampFloat(baseH*z, 180, 1400)
 }
@@ -1955,6 +2114,16 @@ func (u *LiveUI) syncSelectedPreviewFromCacheLocked() {
 	case "remove_bg":
 		u.afterTransparent = u.bgFill == "transparent"
 		u.afterSummary = fmt.Sprintf("%s • %s", strings.ToUpper(u.bgFill), u.t("tab.remove_bg"))
+		u.afterImgW = 0
+		u.afterImgH = 0
+	case "edit":
+		item := u.currentItemLocked()
+		opCount := 0
+		if item != nil {
+			opCount = len(item.Edits.ActiveOps())
+		}
+		u.afterTransparent = false
+		u.afterSummary = fmt.Sprintf("%s • %d ops", u.t("tab.edit"), opCount)
 		u.afterImgW = 0
 		u.afterImgH = 0
 	}
@@ -2180,19 +2349,27 @@ type previewJobSnapshot struct {
 	resizePct       float64
 	outW            int
 	outH            int
-	bgMode          imgproc.BGRemoveMode
-	bgTolerance     int
-	bgFeather       int
-	bgFill          string
-	dataDir         string
-	sharedToolsDir  string
-	customModelPath string
-	customRTPath    string
-	removeBGLabel   string
-	previewImg      image.Image
-	beforeAsset     string
-	afterSeq        uint64
-	assetsDir       string
+	bgMode                 imgproc.BGRemoveMode
+	bgTolerance            int
+	bgFeather              int
+	bgFill                 string
+	bgColorHex             string
+	bgGradHex2             string
+	bgGradAngle            int
+	bgImagePath            string
+	bgImageBlur            int
+	edits                  imgproc.EditStack
+	dataDir                string
+	sharedToolsDir         string
+	customModelPath        string
+	customInpaintModelPath string
+	customRTPath           string
+	removeBGLabel          string
+	editLabel              string
+	previewImg             image.Image
+	beforeAsset            string
+	afterSeq               uint64
+	assetsDir              string
 }
 
 func (u *LiveUI) runPreviewWorker(session *pluginapi.UISession) {
@@ -2220,34 +2397,42 @@ func (u *LiveUI) runPreviewWorker(session *pluginapi.UISession) {
 		nextAfterSeq := u.assetSeq
 
 		snap := previewJobSnapshot{
-			gen:             u.previewGen,
-			item:            item,
-			activeTab:       u.activeTab,
-			compressMode:    u.compressMode,
-			targetFormat:    u.resolvedTargetFormatLocked(item),
-			quality:         u.quality,
-			maxSizePreset:   u.maxSizePreset,
-			autoDownscale:   u.autoDownscale,
-			autoOrient:      u.autoOrient,
-			resizeMode:      u.resizeMode,
-			resizeW:         rw,
-			resizeH:         rh,
-			resizePct:       rp,
-			outW:            outW,
-			outH:            outH,
-			bgMode:          u.bgMode,
-			bgTolerance:     u.bgTolerance,
-			bgFeather:       u.bgFeather,
-			bgFill:          u.bgFill,
-			dataDir:         u.dataDir,
-			sharedToolsDir:  u.sharedToolsDir,
-			customModelPath: u.customModelPath,
-			customRTPath:    u.customRTPath,
-			removeBGLabel:   u.t("tab.remove_bg"),
-			previewImg:      cachedPreview,
-			beforeAsset:     beforeAsset,
-			afterSeq:        nextAfterSeq,
-			assetsDir:       session.AssetsDir(),
+			gen:                    u.previewGen,
+			item:                   item,
+			activeTab:              u.activeTab,
+			compressMode:           u.compressMode,
+			targetFormat:           u.resolvedTargetFormatLocked(item),
+			quality:                u.quality,
+			maxSizePreset:          u.maxSizePreset,
+			autoDownscale:          u.autoDownscale,
+			autoOrient:             u.autoOrient,
+			resizeMode:             u.resizeMode,
+			resizeW:                rw,
+			resizeH:                rh,
+			resizePct:              rp,
+			outW:                   outW,
+			outH:                   outH,
+			bgMode:                 u.bgMode,
+			bgTolerance:            u.bgTolerance,
+			bgFeather:              u.bgFeather,
+			bgFill:                 u.bgFill,
+			bgColorHex:             u.bgColorHex,
+			bgGradHex2:             u.bgGradHex2,
+			bgGradAngle:            u.bgGradAngle,
+			bgImagePath:            u.bgImagePath,
+			bgImageBlur:            u.bgImageBlur,
+			edits:                  item.Edits.Clone(),
+			dataDir:                u.dataDir,
+			sharedToolsDir:         u.sharedToolsDir,
+			customModelPath:        u.customModelPath,
+			customInpaintModelPath: u.customInpaintModelPath,
+			customRTPath:           u.customRTPath,
+			removeBGLabel:          u.t("tab.remove_bg"),
+			editLabel:              u.t("tab.edit"),
+			previewImg:             cachedPreview,
+			beforeAsset:            beforeAsset,
+			afterSeq:               nextAfterSeq,
+			assetsDir:              session.AssetsDir(),
 		}
 		u.mu.Unlock()
 
@@ -2427,6 +2612,11 @@ func executePreviewJob(ctx context.Context, snap previewJobSnapshot) previewJobR
 			KeyG:           255,
 			KeyB:           255,
 			BgFill:         snap.bgFill,
+			BgColorHex:     snap.bgColorHex,
+			BgGradHex2:     snap.bgGradHex2,
+			BgGradAngle:    snap.bgGradAngle,
+			BgImagePath:    snap.bgImagePath,
+			BgImageBlur:    float64(snap.bgImageBlur),
 			ModelPath:      snap.customModelPath,
 			RuntimePath:    snap.customRTPath,
 			DataDir:        snap.dataDir,
@@ -2453,9 +2643,27 @@ func executePreviewJob(ctx context.Context, snap previewJobSnapshot) previewJobR
 				out.afterSummary = err.Error()
 				return out
 			}
-			afterImg = imgproc.CompositeBackground(fg, snap.bgFill)
+			comp, cerr := imgproc.CompositeBackgroundWithSpec(ctx, fg, spec)
+			if cerr != nil {
+				if ctx.Err() != nil {
+					return out
+				}
+				out.reuseBeforeForAfter = true
+				out.afterSummary = cerr.Error()
+				return out
+			}
+			afterImg = comp
 		} else if fg, err := imgproc.RemoveBackgroundPureGo(ctx, previewImg, spec); err == nil {
-			afterImg = imgproc.CompositeBackground(fg, snap.bgFill)
+			comp, cerr := imgproc.CompositeBackgroundWithSpec(ctx, fg, spec)
+			if cerr != nil {
+				if ctx.Err() != nil {
+					return out
+				}
+				out.reuseBeforeForAfter = true
+				out.afterSummary = cerr.Error()
+				return out
+			}
+			afterImg = comp
 		}
 		if ctx.Err() != nil {
 			return out
@@ -2472,6 +2680,51 @@ func executePreviewJob(ctx context.Context, snap previewJobSnapshot) previewJobR
 		out.afterImgW = float64(max(ab.Dx(), 1))
 		out.afterImgH = float64(max(ab.Dy(), 1))
 		out.afterSummary = fmt.Sprintf("%s • %s", strings.ToUpper(snap.bgFill), snap.removeBGLabel)
+
+	case "edit":
+		if previewImg == nil {
+			return out
+		}
+		aiSpec := imgproc.InpaintAISpec{
+			ModelPath:      snap.customInpaintModelPath,
+			RuntimePath:    snap.customRTPath,
+			DataDir:        snap.dataDir,
+			SharedToolsDir: snap.sharedToolsDir,
+		}
+		afterImg, err := imgproc.ApplyEditStack(ctx, previewImg, snap.edits, aiSpec)
+		if err != nil {
+			if errors.Is(err, imgproc.ErrMissingInpaintModel) {
+				out.reuseBeforeForAfter = true
+				out.afterSummary = "Inpaint AI Model Required"
+				return out
+			}
+			if errors.Is(err, imgproc.ErrInvalidAIModel) {
+				out.reuseBeforeForAfter = true
+				out.afterSummary = "Invalid Inpaint AI model"
+				return out
+			}
+			if ctx.Err() != nil {
+				return out
+			}
+			out.reuseBeforeForAfter = true
+			out.afterSummary = err.Error()
+			return out
+		}
+		if ctx.Err() != nil {
+			return out
+		}
+		if snap.assetsDir != "" {
+			if data, err := encodeFastPNG(afterImg); err == nil {
+				name := fmt.Sprintf("after_%d.png", snap.afterSeq)
+				if writeAssetAtomic(snap.assetsDir, name, data) == nil {
+					out.afterAsset = name
+				}
+			}
+		}
+		ab := afterImg.Bounds()
+		out.afterImgW = float64(max(ab.Dx(), 1))
+		out.afterImgH = float64(max(ab.Dy(), 1))
+		out.afterSummary = fmt.Sprintf("%s • %d ops", snap.editLabel, len(snap.edits.ActiveOps()))
 	}
 	return out
 }
@@ -2676,7 +2929,18 @@ func (u *LiveUI) buildBatchSpecLocked() imgproc.BatchSpec {
 			KeyG:           255,
 			KeyB:           255,
 			BgFill:         u.bgFill,
+			BgColorHex:     u.bgColorHex,
+			BgGradHex2:     u.bgGradHex2,
+			BgGradAngle:    u.bgGradAngle,
+			BgImagePath:    u.bgImagePath,
+			BgImageBlur:    float64(u.bgImageBlur),
 			ModelPath:      u.customModelPath,
+			RuntimePath:    u.customRTPath,
+			DataDir:        u.dataDir,
+			SharedToolsDir: u.sharedToolsDir,
+		},
+		EditAI: imgproc.InpaintAISpec{
+			ModelPath:      u.customInpaintModelPath,
 			RuntimePath:    u.customRTPath,
 			DataDir:        u.dataDir,
 			SharedToolsDir: u.sharedToolsDir,
@@ -2727,6 +2991,10 @@ func (u *LiveUI) buildBatchSpecLocked() imgproc.BatchSpec {
 		spec.Resize = imgproc.ResizeSpec{Mode: imgproc.ResizeNone}
 
 	case "remove_bg":
+		spec.TargetFormat = imgproc.FormatOriginal
+		spec.Resize = imgproc.ResizeSpec{Mode: imgproc.ResizeNone}
+
+	case "edit":
 		spec.TargetFormat = imgproc.FormatOriginal
 		spec.Resize = imgproc.ResizeSpec{Mode: imgproc.ResizeNone}
 
@@ -2857,11 +3125,20 @@ func (u *LiveUI) runBatchJob(ctx context.Context, spec imgproc.BatchSpec, sessio
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, job.ErrCanceled) {
 			u.statusMsg = "Canceled"
+			if session != nil {
+				session.Logger().Info("batch job canceled", "mode", spec.Mode)
+			}
 		} else {
 			u.errorMsg = err.Error()
+			if session != nil {
+				session.Logger().Error("batch job failed", "mode", spec.Mode, "error", err.Error())
+			}
 		}
 	} else {
 		u.statusMsg = res.Summary
+		if session != nil {
+			session.Logger().Info("batch job completed", "mode", spec.Mode, "files", len(spec.Items), "outputs", len(res.Outputs), "saved_bytes", savedBytes)
+		}
 		if len(res.Outputs) > 0 {
 			u.lastOutPath = res.Outputs[0]
 		}

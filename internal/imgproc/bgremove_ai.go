@@ -58,14 +58,15 @@ func (c *u2netCachedSession) destroy() {
 	}
 }
 
-// CloseAISession releases the cached U2-Net ONNX session and pinned tensors.
+// CloseAISession releases cached ONNX sessions (U2-Net and Inpaint) and pinned tensors.
 func CloseAISession() {
 	u2netMu.Lock()
-	defer u2netMu.Unlock()
 	if u2netCache != nil {
 		u2netCache.destroy()
 		u2netCache = nil
 	}
+	u2netMu.Unlock()
+	closeInpaintSession()
 }
 
 func ensureORTLocked(runtimePath string, runtimeSize, runtimeMod int64) error {
@@ -79,6 +80,7 @@ func ensureORTLocked(runtimePath string, runtimeSize, runtimeMod int64) error {
 			u2netCache.destroy()
 			u2netCache = nil
 		}
+		closeInpaintSession()
 		_ = ort.DestroyEnvironment()
 		ortInitReady = false
 		ortInitPath = ""

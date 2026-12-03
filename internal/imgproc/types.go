@@ -36,17 +36,21 @@ const (
 )
 
 var (
-	ErrEmptyInput        = errors.New("no input images selected")
-	ErrUnsupportedFormat = errors.New("unsupported image format")
-	ErrInvalidDimensions = errors.New("invalid target dimensions")
-	ErrTargetUnreachable = errors.New("cannot reach target file size")
-	ErrMissingAIModel    = errors.New("AI background removal model not installed")
-	ErrInvalidAIModel    = errors.New("invalid or incompatible ONNX model")
-	ErrDownloadFailed    = errors.New("model download failed")
-	ErrChecksumMismatch  = errors.New("downloaded model checksum mismatch")
-	ErrInvalidOutputDir  = errors.New("invalid output directory")
-	ErrEncodeFailed      = errors.New("image encode failed")
-	ErrImageTooLarge     = errors.New("image exceeds maximum supported dimensions or file size")
+	ErrEmptyInput          = errors.New("no input images selected")
+	ErrUnsupportedFormat   = errors.New("unsupported image format")
+	ErrInvalidDimensions   = errors.New("invalid target dimensions")
+	ErrTargetUnreachable   = errors.New("cannot reach target file size")
+	ErrMissingAIModel      = errors.New("AI background removal model not installed")
+	ErrMissingInpaintModel = errors.New("AI inpainting model not installed")
+	ErrInvalidAIModel      = errors.New("invalid or incompatible ONNX model")
+	ErrDownloadFailed      = errors.New("model download failed")
+	ErrChecksumMismatch    = errors.New("downloaded model checksum mismatch")
+	ErrInvalidOutputDir    = errors.New("invalid output directory")
+	ErrEncodeFailed        = errors.New("image encode failed")
+	ErrImageTooLarge       = errors.New("image exceeds maximum supported dimensions or file size")
+	ErrInvalidHexColor     = errors.New("invalid hex color")
+	ErrEmptyMask           = errors.New("object removal mask is empty")
+	ErrInvalidEditOp       = errors.New("invalid edit operation")
 )
 
 type EncodeOptions struct {
@@ -122,6 +126,7 @@ type ImageItem struct {
 	Crop         CropRect
 	RotateDeg    int
 	FlipH        bool
+	Edits        EditStack
 	PreviewAsset string
 }
 
@@ -134,13 +139,18 @@ type ResizeSpec struct {
 }
 
 type BGRemoveSpec struct {
-	Mode        BGRemoveMode
-	Tolerance   int    // 1..100
-	Feather     int    // 0..30
-	KeyR        uint8  // for color_key
-	KeyG        uint8  // for color_key
-	KeyB        uint8  // for color_key
-	BgFill         string // "transparent", "white", "sage"
+	Mode           BGRemoveMode
+	Tolerance      int    // 1..100
+	Feather        int    // 0..30
+	KeyR           uint8  // for color_key
+	KeyG           uint8  // for color_key
+	KeyB           uint8  // for color_key
+	BgFill         string // "transparent", "white", "sage", "solid", "gradient", "image"
+	BgColorHex     string
+	BgGradHex2     string
+	BgGradAngle    int
+	BgImagePath    string
+	BgImageBlur    float64
 	ModelPath      string
 	RuntimePath    string
 	DataDir        string
@@ -148,7 +158,7 @@ type BGRemoveSpec struct {
 }
 
 type BatchSpec struct {
-	Mode           string // "compress", "resize_crop", "strip_exif", "remove_bg"
+	Mode           string // "compress", "resize_crop", "strip_exif", "remove_bg", "edit"
 	Items          []ImageItem
 	TargetFormat   ImageFormat
 	Quality        int
@@ -157,6 +167,7 @@ type BatchSpec struct {
 	SkipIfLarger   bool
 	Resize         ResizeSpec
 	BGRemove       BGRemoveSpec
+	EditAI         InpaintAISpec
 	StripMetadata  bool
 	AutoOrient     bool
 	PreserveICC    bool

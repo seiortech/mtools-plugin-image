@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -84,10 +86,13 @@ func (u *LiveUI) buildTreeLocked() pluginapi.UITree {
 	}
 
 	root := liveNode("root.col", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
-		Gap:       0,
-		Surface:   "ground",
-		Fill:      true,
-		Shortcuts: []string{"Escape", "ArrowLeft", "ArrowRight", "=", "-", "0", "f"},
+		Gap:     0,
+		Surface: "ground",
+		Fill:    true,
+		Shortcuts: []string{
+			"Escape", "ArrowLeft", "ArrowRight", "=", "-", "0", "f",
+			"Cmd+Z", "Ctrl+Z", "Cmd+Shift+Z", "Ctrl+Y", "[", "]", "Enter", "c",
+		},
 	}, rootChildren...)
 
 	return pluginapi.UITree{
@@ -103,12 +108,14 @@ func (u *LiveUI) buildTopBarLocked() pluginapi.UINode {
 		Grow:  true,
 	},
 		liveNode("tab.mode", pluginapi.UINodeTabs, pluginapi.UITabsProps{
-			Active: u.activeTab,
+			Active:  u.activeTab,
+			Compact: true,
 			Tabs: []pluginapi.SurfaceOption{
 				{Value: "compress", Label: u.t("tab.compress")},
 				{Value: "resize_crop", Label: u.t("tab.resize_crop")},
 				{Value: "strip_exif", Label: u.t("tab.strip_exif")},
 				{Value: "remove_bg", Label: u.t("tab.remove_bg")},
+				{Value: "edit", Label: u.t("tab.edit")},
 			},
 		}),
 	)
@@ -266,6 +273,10 @@ func (u *LiveUI) buildPreviewPaneLocked() pluginapi.UINode {
 				},
 			}),
 		)
+	}
+
+	if u.activeTab == "edit" {
+		return u.buildEditStageLocked()
 	}
 
 	item := u.items[u.selectedIdx]
@@ -915,6 +926,8 @@ func (u *LiveUI) buildRightSidebarLocked() pluginapi.UINode {
 		sections = append(sections, u.buildStripControlsLocked()...)
 	case "remove_bg":
 		sections = append(sections, u.buildRemoveBGControlsLocked()...)
+	case "edit":
+		sections = append(sections, u.buildEditControlsLocked()...)
 	}
 
 	// 3. Output Folder
@@ -1327,12 +1340,76 @@ func (u *LiveUI) buildRemoveBGControlsLocked() []pluginapi.UINode {
 			Label: u.t("bg.fill"),
 			Value: u.bgFill,
 			Options: []pluginapi.SurfaceOption{
-				{Value: "transparent", Label: "Transparent"},
-				{Value: "white", Label: "White"},
-				{Value: "sage", Label: "Sage"},
+				{Value: "transparent", Label: u.t("bg.fill_transparent")},
+				{Value: "white", Label: u.t("bg.fill_white")},
+				{Value: "sage", Label: u.t("bg.fill_sage")},
+				{Value: "solid", Label: u.t("bg.fill_solid")},
+				{Value: "gradient", Label: u.t("bg.fill_gradient")},
+				{Value: "image", Label: u.t("bg.fill_image")},
 			},
 		}),
 	)
+
+	switch u.bgFill {
+	case "solid", "gradient":
+		nodes = append(nodes,
+			liveNode("lbl.bg_color_hex", pluginapi.UINodeText, pluginapi.UITextProps{
+				Text:       u.t("bg.color_hex"),
+				FontSize:   12,
+				FontWeight: 500,
+			}),
+			liveNode("bg.color_hex", pluginapi.UINodeTextInput, pluginapi.UITextInputProps{
+				Value:       u.bgColorHex,
+				Placeholder: "#E4EBE2",
+			}),
+		)
+		if u.bgFill == "gradient" {
+			nodes = append(nodes,
+				liveNode("lbl.bg_grad_hex2", pluginapi.UINodeText, pluginapi.UITextProps{
+					Text:       u.t("bg.grad_hex2"),
+					FontSize:   12,
+					FontWeight: 500,
+				}),
+				liveNode("bg.grad_hex2", pluginapi.UINodeTextInput, pluginapi.UITextInputProps{
+					Value:       u.bgGradHex2,
+					Placeholder: "#6B8064",
+				}),
+				liveNode("lbl.bg_grad_angle", pluginapi.UINodeText, pluginapi.UITextProps{
+					Text:       u.t("bg.grad_angle"),
+					FontSize:   12,
+					FontWeight: 500,
+				}),
+				liveNode("bg.grad_angle", pluginapi.UINodeTextInput, pluginapi.UITextInputProps{
+					Value:       strconv.Itoa(u.bgGradAngle),
+					Placeholder: "135",
+				}),
+			)
+		}
+	case "image":
+		label := u.t("bg.pick_image")
+		if u.bgImagePath != "" {
+			label = filepath.Base(u.bgImagePath)
+		}
+		nodes = append(nodes,
+			liveNode("bg.image_pick", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+				Label: label,
+				Icon:  "upload",
+				PickFile: &pluginapi.UIFilePickerProps{
+					Label:      u.t("bg.pick_image"),
+					Mode:       "open",
+					Extensions: imageExtensions,
+				},
+			}),
+			liveNode("slider.bg_blur", pluginapi.UINodeSlider, pluginapi.UISliderProps{
+				Label:       u.t("bg.image_blur", u.bgImageBlur),
+				Value:       float64(u.bgImageBlur),
+				Min:         0,
+				Max:         40,
+				Step:        1,
+				ValueSuffix: " px",
+			}),
+		)
+	}
 	return nodes
 }
 

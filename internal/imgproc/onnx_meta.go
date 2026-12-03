@@ -32,6 +32,25 @@ type onnxModelIOSpec struct {
 	OutputRank int // 4 ([1,1,H,W]) or 3 ([1,H,W])
 }
 
+type onnxInpaintSchema uint8
+
+const (
+	inpaintSchemaDualNCHW      onnxInpaintSchema = iota + 1 // image [1,3,H,W] + mask [1,1,H,W] -> [1,3,H,W]
+	inpaintSchemaPacked4ChNCHW                              // [1,4,H,W] -> [1,3,H,W]
+	inpaintSchemaPacked4ChNHWC                              // [1,H,W,4] -> [1,H,W,3]
+)
+
+type onnxInpaintIOSpec struct {
+	Schema         onnxInpaintSchema
+	ImageInputName string
+	MaskInputName  string
+	OutputName     string
+	InputW         int
+	InputH         int
+	OutputW        int
+	OutputH        int
+}
+
 type protoReader struct {
 	rs   io.ReadSeeker
 	buf  [4096]byte
@@ -175,48 +194,78 @@ func inspectONNXModelIO(modelPath string) (onnxModelIOSpec, error) {
 }
 
 func parseONNXModelIO(rs io.ReadSeeker, size int64) (onnxModelIOSpec, error) {
+	rawInputs, outputs, initializers, err := parseONNXGraphMeta(rs, size)
+	if err != nil {
+		return onnxModelIOSpec{}, err
+	}
+	return selectSegmentationIO(rawInputs, outputs, initializers)
+}
+
+func inspectONNXInpaintIO(modelPath string) (onnxInpaintIOSpec, error) {
+	f, err := os.Open(modelPath)
+	if err != nil {
+		return onnxInpaintIOSpec{}, err
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return onnxInpaintIOSpec{}, err
+	}
+	if !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > maxONNXModelBytes {
+		return onnxInpaintIOSpec{}, fmt.Errorf("%w: invalid model file size", ErrInvalidAIModel)
+	}
+	rawInputs, outputs, initializers, err := parseONNXGraphMeta(f, st.Size())
+	if err != nil {
+		return onnxInpaintIOSpec{}, err
+	}
+	return selectInpaintIO(rawInputs, outputs, initializers)
+}
+
+func parseONNXGraphMeta(rs io.ReadSeeker, size int64) ([]onnxTensorMeta, []onnxTensorMeta, map[string]struct{}, error) {
 	if size <= 0 || size > maxONNXModelBytes {
-		return onnxModelIOSpec{}, fmt.Errorf("%w: invalid model size", ErrInvalidAIModel)
+		return nil, nil, nil, fmt.Errorf("%w: invalid model size", ErrInvalidAIModel)
 	}
 	r := newProtoReader(rs, size)
-	var spec onnxModelIOSpec
+	var rawInputs, outputs []onnxTensorMeta
+	var initializers map[string]struct{}
 	foundGraph := false
 	for r.pos < size {
 		tag, err := r.readVarint(size)
 		if err != nil {
-			return onnxModelIOSpec{}, err
+			return nil, nil, nil, err
 		}
 		fieldNum := tag >> 3
 		wireType := tag & 7
 		if fieldNum == 0 {
-			return onnxModelIOSpec{}, fmt.Errorf("%w: invalid field number 0", ErrInvalidAIModel)
+			return nil, nil, nil, fmt.Errorf("%w: invalid field number 0", ErrInvalidAIModel)
 		}
 		if fieldNum == 7 && wireType == 2 {
 			ln, err := r.readVarint(size)
 			if err != nil {
-				return onnxModelIOSpec{}, err
+				return nil, nil, nil, err
 			}
 			if ln > uint64(size-r.pos) {
-				return onnxModelIOSpec{}, fmt.Errorf("%w: truncated graph", ErrInvalidAIModel)
+				return nil, nil, nil, fmt.Errorf("%w: truncated graph", ErrInvalidAIModel)
 			}
-			spec, err = parseGraphProto(r, r.pos+int64(ln))
+			rawInputs, outputs, initializers, err = parseGraphProtoMeta(r, r.pos+int64(ln))
 			if err != nil {
-				return onnxModelIOSpec{}, err
+				return nil, nil, nil, err
 			}
 			foundGraph = true
 			continue
 		}
 		if err := r.skipField(wireType, size); err != nil {
-			return onnxModelIOSpec{}, err
+			return nil, nil, nil, err
 		}
 	}
 	if !foundGraph {
-		return onnxModelIOSpec{}, fmt.Errorf("%w: missing ONNX graph", ErrInvalidAIModel)
+		return nil, nil, nil, fmt.Errorf("%w: missing ONNX graph", ErrInvalidAIModel)
 	}
-	return spec, nil
+	return rawInputs, outputs, initializers, nil
 }
 
-func parseGraphProto(r *protoReader, limit int64) (onnxModelIOSpec, error) {
+func parseGraphProtoMeta(r *protoReader, limit int64) ([]onnxTensorMeta, []onnxTensorMeta, map[string]struct{}, error) {
 	initializers := make(map[string]struct{})
 	var rawInputs []onnxTensorMeta
 	var outputs []onnxTensorMeta
@@ -224,25 +273,25 @@ func parseGraphProto(r *protoReader, limit int64) (onnxModelIOSpec, error) {
 	for r.pos < limit {
 		tag, err := r.readVarint(limit)
 		if err != nil {
-			return onnxModelIOSpec{}, err
+			return nil, nil, nil, err
 		}
 		fieldNum := tag >> 3
 		wireType := tag & 7
 		if fieldNum == 0 {
-			return onnxModelIOSpec{}, fmt.Errorf("%w: invalid field number 0", ErrInvalidAIModel)
+			return nil, nil, nil, fmt.Errorf("%w: invalid field number 0", ErrInvalidAIModel)
 		}
 		switch {
 		case fieldNum == 5 && wireType == 2: // GraphProto.initializer (TensorProto)
 			ln, err := r.readVarint(limit)
 			if err != nil {
-				return onnxModelIOSpec{}, err
+				return nil, nil, nil, err
 			}
 			if ln > uint64(limit-r.pos) {
-				return onnxModelIOSpec{}, fmt.Errorf("%w: truncated initializer", ErrInvalidAIModel)
+				return nil, nil, nil, fmt.Errorf("%w: truncated initializer", ErrInvalidAIModel)
 			}
 			name, err := parseTensorName(r, r.pos+int64(ln))
 			if err != nil {
-				return onnxModelIOSpec{}, err
+				return nil, nil, nil, err
 			}
 			if name != "" {
 				initializers[name] = struct{}{}
@@ -250,39 +299,39 @@ func parseGraphProto(r *protoReader, limit int64) (onnxModelIOSpec, error) {
 		case fieldNum == 11 && wireType == 2: // GraphProto.input (ValueInfoProto)
 			ln, err := r.readVarint(limit)
 			if err != nil {
-				return onnxModelIOSpec{}, err
+				return nil, nil, nil, err
 			}
 			raw, err := r.readBytes(int64(ln), maxONNXValueInfoBytes, limit)
 			if err != nil {
-				return onnxModelIOSpec{}, err
+				return nil, nil, nil, err
 			}
 			meta, err := parseValueInfoProto(raw)
 			if err != nil {
-				return onnxModelIOSpec{}, err
+				return nil, nil, nil, err
 			}
 			rawInputs = append(rawInputs, meta)
 		case fieldNum == 12 && wireType == 2: // GraphProto.output (ValueInfoProto)
 			ln, err := r.readVarint(limit)
 			if err != nil {
-				return onnxModelIOSpec{}, err
+				return nil, nil, nil, err
 			}
 			raw, err := r.readBytes(int64(ln), maxONNXValueInfoBytes, limit)
 			if err != nil {
-				return onnxModelIOSpec{}, err
+				return nil, nil, nil, err
 			}
 			meta, err := parseValueInfoProto(raw)
 			if err != nil {
-				return onnxModelIOSpec{}, err
+				return nil, nil, nil, err
 			}
 			outputs = append(outputs, meta)
 		default:
 			if err := r.skipField(wireType, limit); err != nil {
-				return onnxModelIOSpec{}, err
+				return nil, nil, nil, err
 			}
 		}
 	}
 
-	return selectSegmentationIO(rawInputs, outputs, initializers)
+	return rawInputs, outputs, initializers, nil
 }
 
 func parseTensorName(r *protoReader, limit int64) (string, error) {
@@ -673,6 +722,131 @@ func resolveHWDims(h, w int64, defaultH, defaultW int) (int, int, error) {
 		return 0, 0, fmt.Errorf("%w: unsupported spatial dimensions %dx%d", ErrInvalidAIModel, w, h)
 	}
 	return int(h), int(w), nil
+}
+
+func selectInpaintIO(rawInputs, outputs []onnxTensorMeta, initializers map[string]struct{}) (onnxInpaintIOSpec, error) {
+	const defaultInpaintSide = 512
+	var inputs []onnxTensorMeta
+	for _, in := range rawInputs {
+		if in.Name == "" {
+			continue
+		}
+		if _, isInit := initializers[in.Name]; isInit {
+			continue
+		}
+		if in.ElemType != 0 && in.ElemType != onnxElemTypeFloat {
+			return onnxInpaintIOSpec{}, fmt.Errorf("%w: unsupported input %q element type %d (requires float32)", ErrInvalidAIModel, in.Name, in.ElemType)
+		}
+		inputs = append(inputs, in)
+	}
+	var validOutputs []onnxTensorMeta
+	for _, out := range outputs {
+		if out.Name != "" {
+			validOutputs = append(validOutputs, out)
+		}
+	}
+	if len(inputs) == 0 || len(validOutputs) == 0 {
+		return onnxInpaintIOSpec{}, fmt.Errorf("%w: model missing input or output tensors", ErrInvalidAIModel)
+	}
+	out := validOutputs[0]
+	if out.ElemType != 0 && out.ElemType != onnxElemTypeFloat {
+		return onnxInpaintIOSpec{}, fmt.Errorf("%w: unsupported output element type %d (requires float32)", ErrInvalidAIModel, out.ElemType)
+	}
+
+	if len(inputs) >= 2 {
+		var imgIn, maskIn onnxTensorMeta
+		foundImg, foundMask := false, false
+		for _, in := range inputs {
+			if len(in.Dims) != 4 {
+				continue
+			}
+			if in.Dims[1] == 3 && !foundImg {
+				imgIn, foundImg = in, true
+			} else if in.Dims[1] == 1 && !foundMask {
+				maskIn, foundMask = in, true
+			}
+		}
+		if !foundImg && !foundMask && len(inputs) == 2 {
+			imgIn, maskIn = inputs[0], inputs[1]
+			foundImg, foundMask = true, true
+		}
+		if !foundImg || !foundMask {
+			return onnxInpaintIOSpec{}, fmt.Errorf("%w: expected 3-ch image and 1-ch mask inputs", ErrInvalidAIModel)
+		}
+		inH, inW := defaultInpaintSide, defaultInpaintSide
+		if len(imgIn.Dims) == 4 {
+			if (imgIn.Dims[0] > 0 && imgIn.Dims[0] != 1) || (imgIn.Dims[1] > 0 && imgIn.Dims[1] != 3) {
+				return onnxInpaintIOSpec{}, fmt.Errorf("%w: expected [1,3,H,W] image input, got %v", ErrInvalidAIModel, imgIn.Dims)
+			}
+			var err error
+			inH, inW, err = resolveHWDims(imgIn.Dims[2], imgIn.Dims[3], defaultInpaintSide, defaultInpaintSide)
+			if err != nil {
+				return onnxInpaintIOSpec{}, err
+			}
+		}
+		outH, outW := inH, inW
+		if len(out.Dims) == 4 {
+			if (out.Dims[0] > 0 && out.Dims[0] != 1) || (out.Dims[1] > 0 && out.Dims[1] != 3) {
+				return onnxInpaintIOSpec{}, fmt.Errorf("%w: expected [1,3,H,W] output, got %v", ErrInvalidAIModel, out.Dims)
+			}
+			var err error
+			outH, outW, err = resolveHWDims(out.Dims[2], out.Dims[3], inH, inW)
+			if err != nil {
+				return onnxInpaintIOSpec{}, err
+			}
+		}
+		return onnxInpaintIOSpec{
+			Schema:         inpaintSchemaDualNCHW,
+			ImageInputName: imgIn.Name,
+			MaskInputName:  maskIn.Name,
+			OutputName:     out.Name,
+			InputW:         inW,
+			InputH:         inH,
+			OutputW:        outW,
+			OutputH:        outH,
+		}, nil
+	}
+
+	// Single 4-channel packed input (e.g. MI-GAN float32 [1,4,H,W] or [1,H,W,4]).
+	in := inputs[0]
+	if len(in.Dims) != 4 {
+		return onnxInpaintIOSpec{}, fmt.Errorf("%w: expected 4D packed input, got %dD", ErrInvalidAIModel, len(in.Dims))
+	}
+	if in.Dims[0] > 0 && in.Dims[0] != 1 {
+		return onnxInpaintIOSpec{}, fmt.Errorf("%w: expected batch size 1, got %d", ErrInvalidAIModel, in.Dims[0])
+	}
+	switch {
+	case in.Dims[1] == 4:
+		inH, inW, err := resolveHWDims(in.Dims[2], in.Dims[3], defaultInpaintSide, defaultInpaintSide)
+		if err != nil {
+			return onnxInpaintIOSpec{}, err
+		}
+		return onnxInpaintIOSpec{
+			Schema:         inpaintSchemaPacked4ChNCHW,
+			ImageInputName: in.Name,
+			OutputName:     out.Name,
+			InputW:         inW,
+			InputH:         inH,
+			OutputW:        inW,
+			OutputH:        inH,
+		}, nil
+	case in.Dims[3] == 4:
+		inH, inW, err := resolveHWDims(in.Dims[1], in.Dims[2], defaultInpaintSide, defaultInpaintSide)
+		if err != nil {
+			return onnxInpaintIOSpec{}, err
+		}
+		return onnxInpaintIOSpec{
+			Schema:         inpaintSchemaPacked4ChNHWC,
+			ImageInputName: in.Name,
+			OutputName:     out.Name,
+			InputW:         inW,
+			InputH:         inH,
+			OutputW:        inW,
+			OutputH:        inH,
+		}, nil
+	default:
+		return onnxInpaintIOSpec{}, fmt.Errorf("%w: expected 4-channel packed input, got %v", ErrInvalidAIModel, in.Dims)
+	}
 }
 
 // Keep binary import unused-free if needed later; explicitly reference none here.

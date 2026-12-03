@@ -6,6 +6,8 @@ import (
 	"image/color"
 	"image/draw"
 	"math"
+
+	"github.com/disintegration/imaging"
 )
 
 func imageToNRGBACopy(src image.Image) *image.NRGBA {
@@ -271,6 +273,131 @@ func CompositeBackground(src *image.NRGBA, bgFill string) image.Image {
 	default:
 		return src
 	}
+}
+
+// CompositeBackgroundWithSpec composites a transparent foreground onto solid, gradient, or image backdrops.
+func CompositeBackgroundWithSpec(ctx context.Context, fg *image.NRGBA, spec BGRemoveSpec) (image.Image, error) {
+	if fg == nil {
+		return nil, ErrEmptyInput
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	switch spec.BgFill {
+	case "", "transparent":
+		return fg, nil
+	case "white", "sage":
+		return CompositeBackground(fg, spec.BgFill), nil
+	case "solid":
+		col, err := ParseHexColor(spec.BgColorHex)
+		if err != nil {
+			if spec.BgColorHex == "" {
+				col = color.RGBA{R: 255, G: 255, B: 255, A: 255}
+			} else {
+				return nil, err
+			}
+		}
+		col.A = 255
+		return FlattenOpaque(fg, col), nil
+	case "gradient":
+		c1 := color.RGBA{R: 220, G: 230, B: 213, A: 255}
+		if spec.BgColorHex != "" {
+			parsed, err := ParseHexColor(spec.BgColorHex)
+			if err != nil {
+				return nil, err
+			}
+			c1 = parsed
+		}
+		c2 := color.RGBA{R: 74, G: 93, B: 69, A: 255}
+		if spec.BgGradHex2 != "" {
+			parsed, err := ParseHexColor(spec.BgGradHex2)
+			if err != nil {
+				return nil, err
+			}
+			c2 = parsed
+		}
+		return compositeLinearGradient(ctx, fg, c1, c2, spec.BgGradAngle)
+	case "image":
+		if spec.BgImagePath == "" {
+			return fg, nil
+		}
+		return compositeBackdropImage(ctx, fg, spec.BgImagePath, spec.BgImageBlur)
+	default:
+		return fg, nil
+	}
+}
+
+func compositeLinearGradient(ctx context.Context, fg *image.NRGBA, c1, c2 color.RGBA, angleDeg int) (*image.NRGBA, error) {
+	b := fg.Bounds()
+	w, h := b.Dx(), b.Dy()
+	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+	rad := float64(angleDeg) * math.Pi / 180.0
+	dx := math.Cos(rad)
+	dy := math.Sin(rad)
+
+	// Project 4 corners to find min/max along gradient axis.
+	minP, maxP := math.Inf(1), math.Inf(-1)
+	for _, pt := range [4][2]float64{{0, 0}, {float64(w), 0}, {0, float64(h)}, {float64(w), float64(h)}} {
+		p := pt[0]*dx + pt[1]*dy
+		if p < minP {
+			minP = p
+		}
+		if p > maxP {
+			maxP = p
+		}
+	}
+	span := max(maxP-minP, 1e-6)
+
+	for y := 0; y < h; y++ {
+		if y&63 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		srcRow := y * fg.Stride
+		dstRow := y * dst.Stride
+		for x := 0; x < w; x++ {
+			t := (float64(x)*dx + float64(y)*dy - minP) / span
+			if t < 0 {
+				t = 0
+			} else if t > 1 {
+				t = 1
+			}
+			bgR := float64(c1.R)*(1-t) + float64(c2.R)*t
+			bgG := float64(c1.G)*(1-t) + float64(c2.G)*t
+			bgB := float64(c1.B)*(1-t) + float64(c2.B)*t
+
+			so := srcRow + x*4
+			do := dstRow + x*4
+			a := float64(fg.Pix[so+3]) / 255.0
+			invA := 1.0 - a
+			dst.Pix[do] = uint8(math.Round(float64(fg.Pix[so])*a + bgR*invA))
+			dst.Pix[do+1] = uint8(math.Round(float64(fg.Pix[so+1])*a + bgG*invA))
+			dst.Pix[do+2] = uint8(math.Round(float64(fg.Pix[so+2])*a + bgB*invA))
+			dst.Pix[do+3] = 255
+		}
+	}
+	return dst, nil
+}
+
+func compositeBackdropImage(ctx context.Context, fg *image.NRGBA, bgPath string, blurSigma float64) (*image.NRGBA, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b := fg.Bounds()
+	w, h := b.Dx(), b.Dy()
+	bgImg, _, err := DecodeImage(bgPath, w, h)
+	if err != nil {
+		return nil, err
+	}
+	filled := imaging.Fill(bgImg, w, h, imaging.Center, imaging.Linear)
+	if blurSigma > 0 {
+		if blurSigma > 40 {
+			blurSigma = 40
+		}
+		filled = imaging.Blur(filled, blurSigma)
+	}
+	dst := imageToNRGBACopy(filled)
+	compositeLayerOver(dst, fg, 0, 0, 1.0)
+	return dst, nil
 }
 
 func touchesStateBG(state []uint8, w, h, x, y int) bool {

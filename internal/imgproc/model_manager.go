@@ -26,17 +26,22 @@ import (
 )
 
 const (
-	DefaultU2NetModelURL       = "https://huggingface.co/tomjackson2023/rembg/resolve/main/u2netp.onnx"
-	FallbackU2NetModelURL      = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx"
-	DefaultU2NetModelSHA256    = "" // Optional pinned digest; verified when non-empty.
-	DefaultONNXRuntimeVersion  = "1.23.2"
-	DefaultONNXRuntimeNuGetURL = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.23.2/microsoft.ml.onnxruntime.1.23.2.nupkg"
+	DefaultU2NetModelURL         = "https://huggingface.co/tomjackson2023/rembg/resolve/main/u2netp.onnx"
+	FallbackU2NetModelURL        = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx"
+	DefaultLaMaModelURL          = "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx"
+	FallbackLaMaModelURL         = "https://huggingface.co/imagingforgood/lama-512-onnx/resolve/main/lama_512.onnx"
+	DefaultMIGANModelURL         = "https://huggingface.co/andraniksargsyan/migan/resolve/main/migan.onnx"
+	FallbackMIGANModelURL        = "https://huggingface.co/imagingforgood/mi-gan-512-onnx/resolve/main/migan.onnx"
+	DefaultU2NetModelSHA256      = "" // Optional pinned digest; verified when non-empty.
+	DefaultONNXRuntimeVersion    = "1.23.2"
+	DefaultONNXRuntimeNuGetURL   = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.23.2/microsoft.ml.onnxruntime.1.23.2.nupkg"
 
-	MaxModelDownloadBytes  = 64 << 20
-	MaxRuntimeExtractBytes = 128 << 20
-	MaxRuntimeArchiveBytes = 256 << 20
-	maxZipCentralDirBytes  = 4 << 20
-	zipEOCDTailBytes       = 65536
+	MaxModelDownloadBytes        = 64 << 20
+	MaxInpaintModelDownloadBytes = 256 << 20
+	MaxRuntimeExtractBytes       = 128 << 20
+	MaxRuntimeArchiveBytes       = 256 << 20
+	maxZipCentralDirBytes        = 4 << 20
+	zipEOCDTailBytes             = 65536
 )
 
 // ModelFetcherConfig allows callers and tests to override URLs, expected digests,
@@ -254,6 +259,100 @@ func ResolveAIModelComponentsIn(sharedToolsDir, dataDir, customModel, customRunt
 	return modelPath, runtimePath
 }
 
+func resolveSearchRoots(sharedToolsDir, dataDir string) []string {
+	sharedDir := strings.TrimSpace(sharedToolsDir)
+	if sharedDir == "" {
+		sharedDir = pluginapi.NewSharedTools(nil).SharedToolsDir()
+	}
+	searchRoots := make([]string, 0, 2)
+	if sharedDir != "" {
+		sharedDir = filepath.Clean(sharedDir)
+		searchRoots = append(searchRoots, sharedDir)
+	}
+	if dataDir != "" {
+		cleanData := filepath.Clean(dataDir)
+		if cleanData != sharedDir {
+			searchRoots = append(searchRoots, cleanData)
+		}
+	}
+	return searchRoots
+}
+
+func resolveONNXRuntimeIn(searchRoots []string, customRuntime string) string {
+	customRuntime = strings.TrimSpace(customRuntime)
+	if customRuntime != "" && isRegularNonEmptyFile(customRuntime) {
+		return customRuntime
+	}
+	primaryName, _ := PlatformONNXRuntimeLibraryName()
+	for _, root := range searchRoots {
+		if primaryName != "" {
+			for _, cand := range []string{
+				filepath.Join(root, "models", primaryName),
+				filepath.Join(root, primaryName),
+			} {
+				if isRegularNonEmptyFile(cand) {
+					return cand
+				}
+			}
+		}
+		for _, cacheDir := range []string{
+			filepath.Join(root, "models"),
+			root,
+		} {
+			if libPath, err := ort.EnsureOnnxRuntimeSharedLibrary(
+				ort.WithBootstrapCacheDir(cacheDir),
+				ort.WithBootstrapDisableDownload(true),
+			); err == nil && libPath != "" {
+				return libPath
+			}
+		}
+	}
+	return ""
+}
+
+// ResolveInpaintModelComponentsIn independently resolves whichever of the inpainting
+// ONNX model (lama_fp32.onnx / migan.onnx) and ONNX Runtime library are installed.
+func ResolveInpaintModelComponentsIn(sharedToolsDir, dataDir, customModel, customRuntime string) (modelPath string, runtimePath string) {
+	searchRoots := resolveSearchRoots(sharedToolsDir, dataDir)
+	customModel = strings.TrimSpace(customModel)
+	if customModel != "" && isRegularNonEmptyFile(customModel) {
+		modelPath = customModel
+	}
+	if modelPath == "" {
+		names := []string{"lama_fp32.onnx", "migan.onnx", "lama_512.onnx"}
+		for _, root := range searchRoots {
+			for _, name := range names {
+				for _, cand := range []string{
+					filepath.Join(root, "models", name),
+					filepath.Join(root, name),
+				} {
+					if isRegularNonEmptyFile(cand) {
+						modelPath = cand
+						break
+					}
+				}
+				if modelPath != "" {
+					break
+				}
+			}
+			if modelPath != "" {
+				break
+			}
+		}
+	}
+	runtimePath = resolveONNXRuntimeIn(searchRoots, customRuntime)
+	return modelPath, runtimePath
+}
+
+// ResolveInpaintModelPathsIn resolves both the inpainting ONNX model and ONNX Runtime path.
+func ResolveInpaintModelPathsIn(sharedToolsDir, dataDir, customModel, customRuntime string) (modelPath string, runtimePath string, err error) {
+	modelPath, runtimePath = ResolveInpaintModelComponentsIn(sharedToolsDir, dataDir, customModel, customRuntime)
+	if modelPath == "" || runtimePath == "" {
+		return modelPath, runtimePath, ErrMissingInpaintModel
+	}
+	return modelPath, runtimePath, nil
+}
+
 // ResolveAIModelPathsIn resolves AI model and ONNX Runtime paths using an explicit sharedToolsDir
 // before falling back to pluginapi.NewSharedTools(nil).SharedToolsDir() and dataDir.
 func ResolveAIModelPathsIn(sharedToolsDir, dataDir, customModel, customRuntime string) (modelPath string, runtimePath string, err error) {
@@ -336,8 +435,19 @@ func downloadModelFromURL(
 	modelURL, targetDir, expectedSHA256 string,
 	progress func(done, total float64, msg string),
 ) (string, error) {
+	return downloadNamedModelFromURL(ctx, client, modelURL, targetDir, "u2netp.onnx", expectedSHA256, MaxModelDownloadBytes, nil, progress)
+}
+
+func downloadNamedModelFromURL(
+	ctx context.Context,
+	client *http.Client,
+	modelURL, targetDir, fileName, expectedSHA256 string,
+	maxBytes int64,
+	validateFn func(string) error,
+	progress func(done, total float64, msg string),
+) (string, error) {
 	if progress != nil {
-		progress(10, 100, "Downloading u2netp.onnx (~4.7 MB)...")
+		progress(10, 100, fmt.Sprintf("Downloading %s...", fileName))
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, modelURL, nil)
 	if err != nil {
@@ -353,7 +463,7 @@ func downloadModelFromURL(
 		return "", fmt.Errorf("%w: HTTP %d", ErrDownloadFailed, resp.StatusCode)
 	}
 
-	tmp, err := os.CreateTemp(targetDir, "u2netp-*.onnx.tmp")
+	tmp, err := os.CreateTemp(targetDir, strings.TrimSuffix(fileName, ".onnx")+"-*.onnx.tmp")
 	if err != nil {
 		return "", err
 	}
@@ -371,7 +481,7 @@ func downloadModelFromURL(
 	var written int64
 	var headBuf []byte
 	buf := make([]byte, 32*1024)
-	limited := io.LimitReader(resp.Body, MaxModelDownloadBytes+1)
+	limited := io.LimitReader(resp.Body, maxBytes+1)
 	var lastEmit time.Time
 	for {
 		if err := ctx.Err(); err != nil {
@@ -384,7 +494,7 @@ func downloadModelFromURL(
 				headBuf = append(headBuf, buf[:take]...)
 			}
 			written += int64(n)
-			if written > MaxModelDownloadBytes {
+			if written > maxBytes {
 				return "", fmt.Errorf("%w: model exceeds size limit", ErrDownloadFailed)
 			}
 			if _, werr := tmp.Write(buf[:n]); werr != nil {
@@ -394,7 +504,7 @@ func downloadModelFromURL(
 			if progress != nil && totalBytes > 0 && time.Since(lastEmit) >= 100*time.Millisecond {
 				lastEmit = time.Now()
 				pct := 10 + 85*(float64(written)/float64(totalBytes))
-				progress(min(95, pct), 100, fmt.Sprintf("Downloading u2netp.onnx (%.1f MB)...", float64(written)/(1024*1024)))
+				progress(min(95, pct), 100, fmt.Sprintf("Downloading %s (%.1f MB)...", fileName, float64(written)/(1024*1024)))
 			}
 		}
 		if rerr == io.EOF {
@@ -430,7 +540,13 @@ func downloadModelFromURL(
 		return "", err
 	}
 
-	finalPath := filepath.Join(targetDir, "u2netp.onnx")
+	if validateFn != nil {
+		if err := validateFn(tmpPath); err != nil {
+			return "", err
+		}
+	}
+
+	finalPath := filepath.Join(targetDir, fileName)
 	if err := replaceFileAtomic(tmpPath, finalPath); err != nil {
 		return "", err
 	}
@@ -440,6 +556,129 @@ func downloadModelFromURL(
 		progress(100, 100, "AI model ready")
 	}
 	return finalPath, nil
+}
+
+// FetchInpaintModel downloads an ONNX inpainting model (lama_fp32.onnx or migan.onnx)
+// and validates its float32 I/O schema before atomic commit.
+func FetchInpaintModel(
+	ctx context.Context,
+	targetDir string,
+	preset InpaintModelPreset,
+	cfg ModelFetcherConfig,
+	progress func(done, total float64, msg string),
+) (string, error) {
+	if targetDir == "" {
+		return "", ErrInvalidOutputDir
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		return "", err
+	}
+
+	fileName := "lama_fp32.onnx"
+	urls := []string{DefaultLaMaModelURL, FallbackLaMaModelURL}
+	if preset == InpaintPresetMIGAN {
+		fileName = "migan.onnx"
+		urls = []string{DefaultMIGANModelURL, FallbackMIGANModelURL}
+	}
+	if strings.TrimSpace(cfg.ModelURL) != "" {
+		urls = []string{strings.TrimSpace(cfg.ModelURL)}
+	}
+	for _, u := range urls {
+		if err := validateDownloadURL(u, cfg.HTTPClient == nil); err != nil {
+			return "", err
+		}
+	}
+
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Minute}
+	}
+
+	var lastErr error
+	for _, u := range urls {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		finalPath, err := downloadNamedModelFromURL(
+			ctx, client, u, targetDir, fileName, cfg.ExpectedSHA256, MaxInpaintModelDownloadBytes,
+			func(tmpPath string) error {
+				_, verr := inspectONNXInpaintIO(tmpPath)
+				return verr
+			},
+			progress,
+		)
+		if err == nil {
+			return finalPath, nil
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrChecksumMismatch) {
+			return "", err
+		}
+		lastErr = err
+	}
+	return "", lastErr
+}
+
+// FetchInpaintModelAndRuntimePaths ensures both an inpainting ONNX model and the ONNX Runtime
+// shared library are installed, skipping whichever component is already resolved.
+func FetchInpaintModelAndRuntimePaths(
+	ctx context.Context,
+	sharedToolsDir, dataDir, customModel, customRuntime string,
+	preset InpaintModelPreset,
+	cfg ModelFetcherConfig,
+	progress func(done, total float64, msg string),
+) (modelPath string, runtimePath string, err error) {
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
+	targetRoot := strings.TrimSpace(sharedToolsDir)
+	if targetRoot == "" {
+		targetRoot = strings.TrimSpace(dataDir)
+	}
+	if targetRoot == "" {
+		return "", "", ErrInvalidOutputDir
+	}
+	modelsDir := filepath.Join(targetRoot, "models")
+	if err := os.MkdirAll(modelsDir, 0o755); err != nil {
+		return "", "", err
+	}
+
+	modelPath, runtimePath = ResolveInpaintModelComponentsIn(sharedToolsDir, dataDir, customModel, customRuntime)
+
+	if !cfg.SkipORT && runtimePath == "" {
+		runtimePath, err = FetchONNXRuntime(ctx, modelsDir, cfg, func(done, total float64, msg string) {
+			if progress != nil && total > 0 {
+				progress((done/total)*40, 100, msg)
+			}
+		})
+		if err != nil {
+			return "", "", err
+		}
+	}
+
+	if modelPath == "" {
+		base := 0.0
+		span := 100.0
+		if !cfg.SkipORT {
+			base = 40.0
+			span = 60.0
+		}
+		modelPath, err = FetchInpaintModel(ctx, modelsDir, preset, cfg, func(done, total float64, msg string) {
+			if progress != nil && total > 0 {
+				progress(base+(done/total)*span, 100, msg)
+			}
+		})
+		if err != nil {
+			return "", "", err
+		}
+	}
+
+	if progress != nil {
+		progress(100, 100, "AI inpaint model ready")
+	}
+	return modelPath, runtimePath, nil
 }
 
 // FetchONNXRuntime downloads and extracts the platform ONNX Runtime shared library

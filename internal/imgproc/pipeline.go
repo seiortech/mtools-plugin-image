@@ -132,6 +132,11 @@ func effectiveItemFormat(item ImageItem, spec BatchSpec) (ImageFormat, ImageForm
 			targetFmt = FormatPNG
 		}
 	}
+	if spec.Mode == "edit" && item.Edits.HasTransparencyOps() {
+		if targetFmt == FormatJPG || targetFmt == FormatSVG {
+			targetFmt = FormatPNG
+		}
+	}
 	return inFmt, targetFmt
 }
 
@@ -290,7 +295,17 @@ func prepareRasterImage(ctx context.Context, item ImageItem, spec BatchSpec) (im
 		if err != nil {
 			return nil, err
 		}
-		img = CompositeBackground(fg, spec.BGRemove.BgFill)
+		img, err = CompositeBackgroundWithSpec(ctx, fg, spec.BGRemove)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if spec.Mode == "edit" {
+		img, err = ApplyEditStack(ctx, img, item.Edits, spec.EditAI)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	return ApplyRotateCropResize(img, item.Crop, item.RotateDeg, item.FlipH, spec.Resize), nil
