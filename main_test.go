@@ -585,7 +585,7 @@ func TestServeLiveRoundtripAndTabs(t *testing.T) {
 		return findNode(t2.Root, "fullscreen.dialog") == nil
 	})
 
-	send(0, pluginapi.MethodUIClose, pluginapi.UICloseParams{})
+	send(0, pluginapi.MethodUIClose, pluginapi.UICloseParams{Tool: "image"})
 	_ = inW.Close()
 	if err := <-done; err != nil {
 		t.Fatalf("ServeLive returned error: %v", err)

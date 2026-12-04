@@ -303,6 +303,7 @@ func (u *LiveUI) buildEditStageLocked() pluginapi.UINode {
 			Height:   28,
 			Width:    28,
 			Disabled: u.previewZoom <= minPreviewZoom+0.01,
+			Tooltip:  u.t("preview.zoom_out"),
 		}),
 		liveNode("btn.zoom_fit", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: zoomLabel, Variant: "ghost", Height: 28}),
 		liveNode("btn.zoom_in", pluginapi.UINodeButton, pluginapi.UIButtonProps{
@@ -312,6 +313,7 @@ func (u *LiveUI) buildEditStageLocked() pluginapi.UINode {
 			Height:   28,
 			Width:    28,
 			Disabled: u.previewZoom >= maxPreviewZoom-0.01,
+			Tooltip:  u.t("preview.zoom_in"),
 		}),
 	)
 
@@ -851,6 +853,7 @@ func (u *LiveUI) buildEditControlsLocked() []pluginapi.UINode {
 					Variant:  "danger",
 					Width:    24,
 					Height:   24,
+					Tooltip:  u.t("action.remove"),
 				}),
 			))
 		}

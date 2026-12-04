@@ -174,8 +174,10 @@ func (u *LiveUI) buildTopBarLocked() pluginapi.UINode {
 	}
 
 	toggleIcon := "collapse-right"
+	toggleTip := "Collapse Panel"
 	if u.railCollapsed {
 		toggleIcon = "collapse-left"
+		toggleTip = "Expand Panel"
 	}
 	rightControls = append(rightControls,
 		liveNode("btn.rail_toggle", pluginapi.UINodeButton, pluginapi.UIButtonProps{
@@ -184,6 +186,7 @@ func (u *LiveUI) buildTopBarLocked() pluginapi.UINode {
 			Variant:  "secondary",
 			Width:    32,
 			Height:   32,
+			Tooltip:  toggleTip,
 		}),
 	)
 
@@ -877,6 +880,7 @@ func (u *LiveUI) buildRightSidebarLocked() pluginapi.UINode {
 				Variant:  "ghost",
 				Width:    32,
 				Height:   32,
+				Tooltip:  "Expand Panel",
 			}),
 			liveNode("rail.collapsed.ic", pluginapi.UINodeIcon, pluginapi.UIIconProps{
 				Name: "image",
@@ -1062,6 +1066,7 @@ func (u *LiveUI) buildQueueSectionLocked() []pluginapi.UINode {
 				Width:    28,
 				Height:   28,
 				Disabled: u.running,
+				Tooltip:  u.t("action.remove"),
 			}),
 		)
 
@@ -1090,6 +1095,7 @@ func (u *LiveUI) buildQueueSectionLocked() []pluginapi.UINode {
 				Width:    28,
 				Height:   28,
 				Disabled: curPage <= 1,
+				Tooltip:  "Previous Page",
 			}),
 			liveNode("queue.page_lbl", pluginapi.UINodeText, pluginapi.UITextProps{
 				Text:        fmt.Sprintf("Page %d / %d", curPage, totalPages),
@@ -1104,6 +1110,7 @@ func (u *LiveUI) buildQueueSectionLocked() []pluginapi.UINode {
 				Width:    28,
 				Height:   28,
 				Disabled: curPage >= totalPages,
+				Tooltip:  "Next Page",
 			}),
 		))
 	}
