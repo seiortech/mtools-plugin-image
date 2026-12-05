@@ -3,6 +3,7 @@ package imgproc
 import (
 	"fmt"
 	"image/color"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -25,6 +26,12 @@ type RectNorm struct {
 
 // Clamp constrains r within [0..1] bounds with positive size.
 func (r RectNorm) Clamp() RectNorm {
+	if math.IsNaN(r.X) || math.IsInf(r.X, 0) ||
+		math.IsNaN(r.Y) || math.IsInf(r.Y, 0) ||
+		math.IsNaN(r.W) || math.IsInf(r.W, 0) ||
+		math.IsNaN(r.H) || math.IsInf(r.H, 0) {
+		return RectNorm{X: 0, Y: 0, W: 0.1, H: 0.1}
+	}
 	if r.X < 0 {
 		r.W += r.X
 		r.X = 0
@@ -159,6 +166,7 @@ const (
 	EditOpRedact    EditOpKind = "redact"
 	EditOpShape     EditOpKind = "shape"
 	EditOpText      EditOpKind = "text"
+	EditOpCallout   EditOpKind = "callout"
 )
 
 type InpaintOp struct {
@@ -223,10 +231,19 @@ type TextOp struct {
 	Opacity         float64   `json:"opacity"` // 0..1
 }
 
+type CalloutOp struct {
+	Number     int     `json:"number"`
+	X          float64 `json:"x"`
+	Y          float64 `json:"y"`
+	RadiusFrac float64 `json:"radius_frac"`
+	ColorHex   string  `json:"color_hex"`
+}
+
 type EditOp struct {
 	ID        string       `json:"id"`
 	Kind      EditOpKind   `json:"kind"`
 	Label     string       `json:"label"`
+	Hidden    bool         `json:"hidden,omitempty"`
 	Inpaint   *InpaintOp   `json:"inpaint,omitempty"`
 	FillBG    *FillBGOp    `json:"fill_bg,omitempty"`
 	FloodFill *FloodFillOp `json:"flood_fill,omitempty"`
@@ -235,6 +252,7 @@ type EditOp struct {
 	Redact    *RedactOp    `json:"redact,omitempty"`
 	Shape     *ShapeOp     `json:"shape,omitempty"`
 	Text      *TextOp      `json:"text,omitempty"`
+	Callout   *CalloutOp   `json:"callout,omitempty"`
 }
 
 type AdjustmentsSpec struct {
@@ -342,6 +360,25 @@ func (s *EditStack) UpdateText(id string, fn func(*TextOp)) bool {
 			cp := *s.Ops[i].Text
 			fn(&cp)
 			s.Ops[i].Text = &cp
+			if txt := strings.TrimSpace(cp.Text); txt != "" {
+				if len(txt) > 20 {
+					txt = txt[:17] + "..."
+				}
+				s.Ops[i].Label = "Text: " + txt
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func (s *EditStack) ToggleVisibility(id string) bool {
+	if id == "" {
+		return false
+	}
+	for i := 0; i < min(s.Cursor, len(s.Ops)); i++ {
+		if s.Ops[i].ID == id {
+			s.Ops[i].Hidden = !s.Ops[i].Hidden
 			return true
 		}
 	}
@@ -435,6 +472,10 @@ func cloneEditOp(op EditOp) EditOp {
 	if op.Text != nil {
 		cp := *op.Text
 		op.Text = &cp
+	}
+	if op.Callout != nil {
+		cp := *op.Callout
+		op.Callout = &cp
 	}
 	return op
 }

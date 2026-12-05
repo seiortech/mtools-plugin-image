@@ -3,6 +3,7 @@ package imgui
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"image"
 	"image/color"
 	"image/png"
@@ -135,8 +136,15 @@ func TestLiveUIRootViewportAndSettingsReload(t *testing.T) {
 	live.mu.Unlock()
 
 	customOut := filepath.Join(dir, "custom-out")
-	settingsJSON := `{"output_dir":"` + customOut + `","default_quality":"91","preserve_icc":"false"}`
-	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settingsJSON), 0o644); err != nil {
+	settingsBytes, err := json.Marshal(map[string]string{
+		"output_dir":      customOut,
+		"default_quality": "91",
+		"preserve_icc":    "false",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), settingsBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := live.Event(context.Background(), pluginapi.UIEvent{
@@ -693,5 +701,162 @@ func TestLiveUIPaletteAssetCleanupOnClose(t *testing.T) {
 	live.mu.Unlock()
 	if pal != "" {
 		t.Fatalf("expected paletteAsset cleared on Close, got %q", pal)
+	}
+}
+
+func TestLiveUILocaleParity(t *testing.T) {
+	load := func(path string) map[string]string {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		var doc struct {
+			Strings map[string]string `json:"strings"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal %s: %v", path, err)
+		}
+		return doc.Strings
+	}
+	en := load(filepath.Join("locales", "en.json"))
+	id := load(filepath.Join("locales", "id.json"))
+	for k := range en {
+		if _, ok := id[k]; !ok {
+			t.Errorf("locale id.json missing key %q", k)
+		}
+	}
+	for k := range id {
+		if _, ok := en[k]; !ok {
+			t.Errorf("locale id.json has extra key %q not in en.json", k)
+		}
+	}
+}
+
+func TestLiveUIStatusBoxWCAGContrast(t *testing.T) {
+	for _, tone := range []string{"danger", "success", "accent"} {
+		box := statusBox("test.box", tone, "Error: sample")
+		if err := (pluginapi.UITree{Rev: 1, Root: box}).Validate(); err != nil {
+			t.Fatalf("statusBox(%q) Validate: %v", tone, err)
+		}
+		cp, err := pluginapi.DecodeProps[pluginapi.UIContainerProps](box)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cp.Surface != "paper" || cp.BorderToken != tone || cp.BorderSides != [4]int{0, 0, 2, 4} {
+			t.Fatalf("unexpected statusBox container props for %q: %+v", tone, cp)
+		}
+		if len(box.Children) != 1 {
+			t.Fatalf("expected 1 child in statusBox, got %d", len(box.Children))
+		}
+		tp, err := pluginapi.DecodeProps[pluginapi.UITextProps](box.Children[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tp.Variant != "" {
+			t.Fatalf("expected default Ink text (Variant == \"\"), got %q on paper", tp.Variant)
+		}
+	}
+}
+
+func findTestNode(root pluginapi.UINode, id string) *pluginapi.UINode {
+	if root.ID == id {
+		return &root
+	}
+	for _, ch := range root.Children {
+		if found := findTestNode(ch, id); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+func TestLiveUIComparePeekApplyEditsCalloutVisibilityRevealGuard(t *testing.T) {
+	dir := t.TempDir()
+	imgPath := writeTinyPNG(t, dir, "sample.png")
+	live, err := NewLiveUI(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close(context.Background())
+
+	live.mu.Lock()
+	live.items = []imgproc.ImageItem{{
+		Path:      imgPath,
+		Name:      "sample.png",
+		Format:    imgproc.FormatPNG,
+		Width:     32,
+		Height:    24,
+		SizeBytes: 128,
+	}}
+	live.selectedIdx = 0
+	live.viewportW = 900
+	live.beforeW = 320
+	live.beforeH = 240
+	live.afterW = 320
+	live.afterH = 240
+	live.lastOutPath = "relative/path.png"
+	tree := live.buildTreeLocked()
+	live.mu.Unlock()
+
+	if err := tree.Validate(); err != nil {
+		t.Fatalf("initial tree.Validate: %v", err)
+	}
+	if findTestNode(tree.Root, "btn.reveal") != nil {
+		t.Fatal("btn.reveal should not render for relative lastOutPath")
+	}
+
+	absOut := filepath.Join(dir, "out.png")
+	live.mu.Lock()
+	live.lastOutPath = absOut
+	tree = live.buildTreeLocked()
+	live.mu.Unlock()
+	if findTestNode(tree.Root, "btn.reveal") == nil {
+		t.Fatal("btn.reveal should render for absolute lastOutPath")
+	}
+
+	// Compare toggle + Peek Original + Apply Edits
+	for _, node := range []string{"btn.compare_toggle", "btn.peek_original", "chk.apply_edits"} {
+		if err := live.Event(context.Background(), pluginapi.UIEvent{Rev: 2, Node: node, Kind: pluginapi.UIEventClick}, nil); err != nil {
+			t.Fatalf("event %s: %v", node, err)
+		}
+	}
+	live.mu.Lock()
+	spec := live.buildBatchSpecLocked()
+	if !spec.ApplyEdits {
+		live.mu.Unlock()
+		t.Fatal("expected ApplyEdits == true after chk.apply_edits")
+	}
+	live.activeTab = "edit"
+	live.mu.Unlock()
+
+	// Callout tool placement + layer visibility toggle
+	if err := live.Event(context.Background(), pluginapi.UIEvent{Rev: 3, Node: "edit.tool.callout", Kind: pluginapi.UIEventClick}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := live.Event(context.Background(), pluginapi.UIEvent{Rev: 4, Node: "edit.canvas", Kind: pluginapi.UIEventClick, Value: "160,120"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	live.mu.Lock()
+	ops := live.items[0].Edits.ActiveOps()
+	if len(ops) != 1 || ops[0].Kind != imgproc.EditOpCallout || ops[0].Callout == nil || ops[0].Callout.Number != 1 {
+		live.mu.Unlock()
+		t.Fatalf("expected callout #1 op, got %+v", ops)
+	}
+	opID := ops[0].ID
+	live.mu.Unlock()
+
+	if err := live.Event(context.Background(), pluginapi.UIEvent{Rev: 5, Node: "btn.edit_vis." + opID, Kind: pluginapi.UIEventClick}, nil); err != nil {
+		t.Fatal(err)
+	}
+	live.mu.Lock()
+	active := live.items[0].Edits.ActiveOps()
+	if len(active) != 1 || !active[0].Hidden {
+		live.mu.Unlock()
+		t.Fatalf("expected op %s to be marked Hidden, got %+v", opID, active)
+	}
+	tree = live.buildTreeLocked()
+	live.mu.Unlock()
+	if err := tree.Validate(); err != nil {
+		t.Fatalf("edit tree.Validate after callout+hide: %v", err)
 	}
 }

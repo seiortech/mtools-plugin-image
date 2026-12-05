@@ -1,7 +1,9 @@
 package imgproc
 
 import (
+	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/seiortech/mtools-sdk/job"
@@ -28,5 +30,9 @@ type HistoryStore = job.HistoryStore[HistoryItem]
 
 // NewHistoryStore initializes the history store inside the plugin data directory.
 func NewHistoryStore(dataDir string) *HistoryStore {
-	return job.NewHistoryStore[HistoryItem](filepath.Join(dataDir, "history.json"))
+	dir := strings.TrimSpace(dataDir)
+	if dir == "" {
+		dir = filepath.Join(os.TempDir(), "mtools-plugin-image")
+	}
+	return job.NewHistoryStore[HistoryItem](filepath.Join(dir, "history.json"))
 }

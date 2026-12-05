@@ -205,3 +205,25 @@ func TestInspectONNXModelIO(t *testing.T) {
 
 // Keep binary import used if needed.
 var _ = binary.LittleEndian
+
+func TestONNXMetaSplitGraphAndInpaintSelection(t *testing.T) {
+	// Split GraphProto fields merged across top-level chunks
+	partA := pbBytesField(11, pbValueInfo("image", onnxElemTypeFloat, []pbDim{{val: 1}, {val: 3}, {val: 512}, {val: 512}}))
+	partB := pbBytesField(11, pbValueInfo("mask", onnxElemTypeFloat, []pbDim{{val: 1}, {val: 1}, {val: 512}, {val: 512}}))
+	partC := pbBytesField(12, pbValueInfo("output", onnxElemTypeFloat, []pbDim{{val: 1}, {val: 3}, {val: 512}, {val: 512}}))
+	model := append(pbVarintField(1, 7), pbBytesField(7, partA)...)
+	model = append(model, pbBytesField(7, partB)...)
+	model = append(model, pbBytesField(7, partC)...)
+
+	rawInputs, outputs, initializers, err := parseONNXGraphMeta(bytes.NewReader(model), int64(len(model)))
+	if err != nil {
+		t.Fatalf("parseONNXGraphMeta split graph: %v", err)
+	}
+	spec, err := selectInpaintIO(rawInputs, outputs, initializers)
+	if err != nil {
+		t.Fatalf("selectInpaintIO split graph: %v", err)
+	}
+	if spec.ImageInputName != "image" || spec.MaskInputName != "mask" || spec.OutputName != "output" {
+		t.Fatalf("selectInpaintIO = (%q,%q,%q)", spec.ImageInputName, spec.MaskInputName, spec.OutputName)
+	}
+}

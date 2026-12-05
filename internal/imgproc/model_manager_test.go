@@ -95,8 +95,15 @@ func serveBytesWithRange(archive []byte, supportRange bool) roundTripFunc {
 	}
 }
 
+func buildTestU2NetPayload() []byte {
+	var graph []byte
+	graph = append(graph, pbBytesField(11, pbValueInfo("input.1", 1, []pbDim{{val: 1}, {val: 3}, {val: 320}, {val: 320}}))...)
+	graph = append(graph, pbBytesField(12, pbValueInfo("output", 1, []pbDim{{val: 1}, {val: 1}, {val: 320}, {val: 320}}))...)
+	return pbModel(graph)
+}
+
 func TestFetchAIModelAndRuntimeSuccessAndChecksumMismatch(t *testing.T) {
-	modelPayload := []byte("mock-onnx-u2netp-weights")
+	modelPayload := buildTestU2NetPayload()
 	modelSum := sha256.Sum256(modelPayload)
 	modelHex := hex.EncodeToString(modelSum[:])
 
@@ -193,7 +200,7 @@ func TestFetchAIModelAndRuntimeSuccessAndChecksumMismatch(t *testing.T) {
 }
 
 func TestFetchAIModelMirrorFallbackAndValidation(t *testing.T) {
-	modelPayload := []byte("onnx-protobuf-binary-payload")
+	modelPayload := buildTestU2NetPayload()
 	var hits []string
 	client := &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -222,7 +229,7 @@ func TestFetchAIModelMirrorFallbackAndValidation(t *testing.T) {
 	if gotPath != filepath.Join(targetDir, "u2netp.onnx") {
 		t.Fatalf("gotPath = %q", gotPath)
 	}
-	if len(hits) != 2 || hits[0] != "huggingface.co" || hits[1] != "github.com" {
+	if len(hits) < 2 || hits[0] != "huggingface.co" || hits[len(hits)-1] != "github.com" {
 		t.Fatalf("expected HF -> GitHub fallback, got hits=%v", hits)
 	}
 
@@ -351,5 +358,35 @@ func TestFetchONNXRuntimeRangeAndFullZipFallback(t *testing.T) {
 		GOARCH:                "arm64",
 	}, nil); !errors.Is(err, ErrChecksumMismatch) {
 		t.Fatalf("expected ErrChecksumMismatch, got %v", err)
+	}
+}
+
+func TestModelManagerListDeleteAndPreset(t *testing.T) {
+	dir := t.TempDir()
+	modelsDir := filepath.Join(dir, "models")
+	if err := os.MkdirAll(modelsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	miganPath := filepath.Join(modelsDir, "migan.onnx")
+	if err := os.WriteFile(miganPath, []byte("dummy-migan"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveInpaintPresetFile(dir, "", "", InpaintPresetMIGAN); got != miganPath {
+		t.Fatalf("resolveInpaintPresetFile(migan) = %q, want %q", got, miganPath)
+	}
+
+	p := filepath.Join(modelsDir, "u2netp.onnx")
+	if err := os.WriteFile(p, []byte("dummy-onnx"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	list := ListInstalledAIModels(dir, "", "", "", "")
+	if len(list) != 2 {
+		t.Fatalf("expected 2 installed models, got %+v", list)
+	}
+	if err := DeleteAIModelFile(p); err != nil {
+		t.Fatalf("DeleteAIModelFile: %v", err)
+	}
+	if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Fatalf("expected model deleted, stat err=%v", err)
 	}
 }

@@ -1,7 +1,6 @@
 package imgproc
 
 import (
-	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
@@ -248,9 +247,18 @@ func parseONNXGraphMeta(rs io.ReadSeeker, size int64) ([]onnxTensorMeta, []onnxT
 			if ln > uint64(size-r.pos) {
 				return nil, nil, nil, fmt.Errorf("%w: truncated graph", ErrInvalidAIModel)
 			}
-			rawInputs, outputs, initializers, err = parseGraphProtoMeta(r, r.pos+int64(ln))
+			gInputs, gOutputs, gInits, err := parseGraphProtoMeta(r, r.pos+int64(ln))
 			if err != nil {
 				return nil, nil, nil, err
+			}
+			rawInputs = append(rawInputs, gInputs...)
+			outputs = append(outputs, gOutputs...)
+			if initializers == nil {
+				initializers = gInits
+			} else {
+				for k := range gInits {
+					initializers[k] = struct{}{}
+				}
 			}
 			foundGraph = true
 			continue
@@ -266,6 +274,10 @@ func parseONNXGraphMeta(rs io.ReadSeeker, size int64) ([]onnxTensorMeta, []onnxT
 }
 
 func parseGraphProtoMeta(r *protoReader, limit int64) ([]onnxTensorMeta, []onnxTensorMeta, map[string]struct{}, error) {
+	const (
+		maxONNXInitializers = 16384
+		maxONNXIOEntries    = 256
+	)
 	initializers := make(map[string]struct{})
 	var rawInputs []onnxTensorMeta
 	var outputs []onnxTensorMeta
@@ -282,6 +294,9 @@ func parseGraphProtoMeta(r *protoReader, limit int64) ([]onnxTensorMeta, []onnxT
 		}
 		switch {
 		case fieldNum == 5 && wireType == 2: // GraphProto.initializer (TensorProto)
+			if len(initializers) >= maxONNXInitializers {
+				return nil, nil, nil, fmt.Errorf("%w: too many initializers", ErrInvalidAIModel)
+			}
 			ln, err := r.readVarint(limit)
 			if err != nil {
 				return nil, nil, nil, err
@@ -297,6 +312,9 @@ func parseGraphProtoMeta(r *protoReader, limit int64) ([]onnxTensorMeta, []onnxT
 				initializers[name] = struct{}{}
 			}
 		case fieldNum == 11 && wireType == 2: // GraphProto.input (ValueInfoProto)
+			if len(rawInputs) >= maxONNXIOEntries {
+				return nil, nil, nil, fmt.Errorf("%w: too many graph inputs", ErrInvalidAIModel)
+			}
 			ln, err := r.readVarint(limit)
 			if err != nil {
 				return nil, nil, nil, err
@@ -311,6 +329,9 @@ func parseGraphProtoMeta(r *protoReader, limit int64) ([]onnxTensorMeta, []onnxT
 			}
 			rawInputs = append(rawInputs, meta)
 		case fieldNum == 12 && wireType == 2: // GraphProto.output (ValueInfoProto)
+			if len(outputs) >= maxONNXIOEntries {
+				return nil, nil, nil, fmt.Errorf("%w: too many graph outputs", ErrInvalidAIModel)
+			}
 			ln, err := r.readVarint(limit)
 			if err != nil {
 				return nil, nil, nil, err
@@ -784,6 +805,18 @@ func selectInpaintIO(rawInputs, outputs []onnxTensorMeta, initializers map[strin
 				return onnxInpaintIOSpec{}, err
 			}
 		}
+		if len(maskIn.Dims) == 4 {
+			if (maskIn.Dims[0] > 0 && maskIn.Dims[0] != 1) || (maskIn.Dims[1] > 0 && maskIn.Dims[1] != 1) {
+				return onnxInpaintIOSpec{}, fmt.Errorf("%w: expected [1,1,H,W] mask input, got %v", ErrInvalidAIModel, maskIn.Dims)
+			}
+			mH, mW, err := resolveHWDims(maskIn.Dims[2], maskIn.Dims[3], inH, inW)
+			if err != nil {
+				return onnxInpaintIOSpec{}, err
+			}
+			if mH != inH || mW != inW {
+				return onnxInpaintIOSpec{}, fmt.Errorf("%w: mask dims %dx%d mismatch image dims %dx%d", ErrInvalidAIModel, mW, mH, inW, inH)
+			}
+		}
 		outH, outW := inH, inW
 		if len(out.Dims) == 4 {
 			if (out.Dims[0] > 0 && out.Dims[0] != 1) || (out.Dims[1] > 0 && out.Dims[1] != 3) {
@@ -821,19 +854,37 @@ func selectInpaintIO(rawInputs, outputs []onnxTensorMeta, initializers map[strin
 		if err != nil {
 			return onnxInpaintIOSpec{}, err
 		}
+		outH, outW := inH, inW
+		if len(out.Dims) == 4 {
+			if (out.Dims[0] > 0 && out.Dims[0] != 1) || (out.Dims[1] > 0 && out.Dims[1] != 3) {
+				return onnxInpaintIOSpec{}, fmt.Errorf("%w: expected [1,3,H,W] output, got %v", ErrInvalidAIModel, out.Dims)
+			}
+			if outH, outW, err = resolveHWDims(out.Dims[2], out.Dims[3], inH, inW); err != nil {
+				return onnxInpaintIOSpec{}, err
+			}
+		}
 		return onnxInpaintIOSpec{
 			Schema:         inpaintSchemaPacked4ChNCHW,
 			ImageInputName: in.Name,
 			OutputName:     out.Name,
 			InputW:         inW,
 			InputH:         inH,
-			OutputW:        inW,
-			OutputH:        inH,
+			OutputW:        outW,
+			OutputH:        outH,
 		}, nil
 	case in.Dims[3] == 4:
 		inH, inW, err := resolveHWDims(in.Dims[1], in.Dims[2], defaultInpaintSide, defaultInpaintSide)
 		if err != nil {
 			return onnxInpaintIOSpec{}, err
+		}
+		outH, outW := inH, inW
+		if len(out.Dims) == 4 {
+			if (out.Dims[0] > 0 && out.Dims[0] != 1) || (out.Dims[3] > 0 && out.Dims[3] != 3) {
+				return onnxInpaintIOSpec{}, fmt.Errorf("%w: expected [1,H,W,3] output, got %v", ErrInvalidAIModel, out.Dims)
+			}
+			if outH, outW, err = resolveHWDims(out.Dims[1], out.Dims[2], inH, inW); err != nil {
+				return onnxInpaintIOSpec{}, err
+			}
 		}
 		return onnxInpaintIOSpec{
 			Schema:         inpaintSchemaPacked4ChNHWC,
@@ -841,13 +892,10 @@ func selectInpaintIO(rawInputs, outputs []onnxTensorMeta, initializers map[strin
 			OutputName:     out.Name,
 			InputW:         inW,
 			InputH:         inH,
-			OutputW:        inW,
-			OutputH:        inH,
+			OutputW:        outW,
+			OutputH:        outH,
 		}, nil
 	default:
 		return onnxInpaintIOSpec{}, fmt.Errorf("%w: expected 4-channel packed input, got %v", ErrInvalidAIModel, in.Dims)
 	}
 }
-
-// Keep binary import unused-free if needed later; explicitly reference none here.
-var _ = binary.LittleEndian

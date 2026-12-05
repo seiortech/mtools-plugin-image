@@ -2,12 +2,12 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/seiortech/mtools-plugin-image/imgui"
 	"github.com/seiortech/mtools-plugin-image/internal/imgproc"
@@ -36,8 +36,8 @@ func resolvePluginDataDir(fallback string, settings map[string]string) string {
 }
 
 func resolveDownloadDir(inputs map[string][]string, sharedDir, dataDir string) string {
-	if outDir := firstInput(inputs, "output_dir"); outDir != "" {
-		return outDir
+	if outDir := firstInput(inputs, "output_dir"); outDir != "" && outDir != "~/Downloads" {
+		return imgproc.ExpandHomePath(outDir)
 	}
 	if sharedDir != "" {
 		return filepath.Join(sharedDir, "models")
@@ -46,6 +46,7 @@ func resolveDownloadDir(inputs map[string][]string, sharedDir, dataDir string) s
 }
 
 func (s *imageServer) Inspect(ctx context.Context, params pluginapi.InspectParams) (pluginapi.InspectResult, error) {
+	logger := pluginapi.LoggerFromContext(ctx)
 	dataDir := resolvePluginDataDir(s.dataDir, params.Settings)
 	modelPath, rtPath := imgproc.ResolveAIModelComponentsIn(
 		params.SharedToolsDir(),
@@ -93,13 +94,20 @@ func (s *imageServer) Inspect(ctx context.Context, params pluginapi.InspectParam
 		"u2net":   helper,
 		"inpaint": inpaintHelper,
 	}
+	if !helper.Found || !inpaintHelper.Found {
+		logger.Debug("inspect helper status", "component", "runner", "u2net_ready", helper.Found, "inpaint_ready", inpaintHelper.Found)
+	}
 
 	if files := resolveInputFiles(params.Inputs); len(files) > 0 {
 		var metaLines []string
 		for _, f := range files {
+			if err := ctx.Err(); err != nil {
+				return pluginapi.InspectResult{}, err
+			}
 			item, err := imgproc.ProbeFile(f)
 			if err != nil {
-				metaLines = append(metaLines, fmt.Sprintf("%s: error (%v)", filepath.Base(f), err))
+				logger.Warn("inspect probe failed", "component", "runner", "file", filepath.Base(f), "error", pluginapi.RedactString(err.Error()))
+				metaLines = append(metaLines, fmt.Sprintf("%s: error (%s)", filepath.Base(f), pluginapi.RedactString(err.Error())))
 				continue
 			}
 			risk := "Clean"
@@ -124,9 +132,11 @@ func (s *imageServer) Inspect(ctx context.Context, params pluginapi.InspectParam
 }
 
 func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit func(pluginapi.Progress) error) (pluginapi.RunResult, error) {
+	logger := pluginapi.LoggerFromContext(ctx)
 	dataDir := resolvePluginDataDir(s.dataDir, params.Settings)
 	switch params.Action {
 	case "fetch_ai_model":
+		logger.Info("fetching AI model", "component", "runner", "action", params.Action)
 		_ = emit(pluginapi.Progress{
 			JobID:   params.JobID,
 			Done:    5,
@@ -149,8 +159,10 @@ func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit 
 			})
 		})
 		if err != nil {
+			logger.Error("AI model fetch failed", "component", "runner", "error", pluginapi.RedactString(err.Error()))
 			return pluginapi.RunResult{JobID: params.JobID}, err
 		}
+		logger.Info("AI model ready", "component", "runner", "model", filepath.Base(modelPath))
 		return pluginapi.RunResult{
 			JobID:   params.JobID,
 			Outputs: []string{modelPath},
@@ -158,6 +170,7 @@ func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit 
 		}, nil
 
 	case "fetch_onnxruntime_lib", "fetch_onnx_runtime":
+		logger.Info("fetching ONNX Runtime", "component", "runner", "action", params.Action)
 		_ = emit(pluginapi.Progress{
 			JobID:   params.JobID,
 			Done:    5,
@@ -180,8 +193,10 @@ func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit 
 			})
 		})
 		if err != nil {
+			logger.Error("ONNX Runtime fetch failed", "component", "runner", "error", pluginapi.RedactString(err.Error()))
 			return pluginapi.RunResult{JobID: params.JobID}, err
 		}
+		logger.Info("ONNX Runtime ready", "component", "runner", "runtime", filepath.Base(rtPath))
 		return pluginapi.RunResult{
 			JobID:   params.JobID,
 			Outputs: []string{rtPath},
@@ -224,10 +239,10 @@ func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit 
 			},
 		)
 		if err != nil {
-			pluginapi.LoggerFromContext(ctx).Error("inpaint model fetch failed", "variant", string(variant), "error", err.Error())
+			logger.Error("inpaint model fetch failed", "component", "runner", "variant", string(variant), "error", pluginapi.RedactString(err.Error()))
 			return pluginapi.RunResult{JobID: params.JobID}, err
 		}
-		pluginapi.LoggerFromContext(ctx).Info("inpaint model ready", "variant", string(variant), "model", filepath.Base(modelPath))
+		logger.Info("inpaint model ready", "component", "runner", "variant", string(variant), "model", filepath.Base(modelPath))
 		return pluginapi.RunResult{
 			JobID:   params.JobID,
 			Outputs: []string{modelPath, rtPath},
@@ -239,10 +254,15 @@ func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit 
 		if len(files) == 0 {
 			return pluginapi.RunResult{JobID: params.JobID}, imgproc.ErrEmptyInput
 		}
+		logger.Info("batch action started", "component", "runner", "action", params.Action, "files", len(files))
 		var items []imgproc.ImageItem
 		for _, f := range files {
+			if err := ctx.Err(); err != nil {
+				return pluginapi.RunResult{JobID: params.JobID}, err
+			}
 			item, err := imgproc.ProbeFile(f)
 			if err != nil {
+				logger.Error("batch probe failed", "component", "runner", "action", params.Action, "file", filepath.Base(f), "error", pluginapi.RedactString(err.Error()))
 				return pluginapi.RunResult{JobID: params.JobID}, err
 			}
 			items = append(items, item)
@@ -251,6 +271,7 @@ func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit 
 		if outDir == "" {
 			outDir = strings.TrimSpace(params.Settings["output_dir"])
 		}
+		outDir = imgproc.ExpandHomePath(outDir)
 		if outDir == "" {
 			outDir = filepath.Join(filepath.Dir(files[0]), "mtools-image-out")
 		}
@@ -261,17 +282,19 @@ func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit 
 		if targetFmt == "" || params.Action == "strip_exif" {
 			targetFmt = imgproc.FormatOriginal
 		}
-		quality := intInput(params.Inputs, "quality", intSetting(params.Settings, "default_quality", 82))
-		maxKB := intInput(params.Inputs, "max_size_kb", 0)
-		rw := intInput(params.Inputs, "width", 0)
-		rh := intInput(params.Inputs, "height", 0)
+		quality := min(max(intInput(params.Inputs, "quality", intSetting(params.Settings, "default_quality", 82)), 1), 100)
+		maxKB := min(max(intInput(params.Inputs, "max_size_kb", 0), 0), 1024*1024)
+		rw := max(intInput(params.Inputs, "width", 0), 0)
+		rh := max(intInput(params.Inputs, "height", 0), 0)
 		resizeMode := parseResizeMode(firstInput(params.Inputs, "resize_mode"))
 		var pct float64
 		if resizeMode == imgproc.ResizePercent {
-			pct = float64(rw)
+			pct = float64(intInput(params.Inputs, "percent", 50))
 			if pct <= 0 {
 				pct = 50
 			}
+			rw = 0
+			rh = 0
 		}
 
 		autoOrient := boolInput(params.Inputs, params.Settings, "auto_orient", true)
@@ -280,7 +303,7 @@ func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit 
 		stripMeta := params.Action == "strip_exif" || boolInput(params.Inputs, params.Settings, "strip_exif", false)
 
 		bgMode := parseBGRemoveMode(firstInput(params.Inputs, "bg_mode"))
-		tolerance := intInput(params.Inputs, "tolerance", 24)
+		tolerance := min(max(intInput(params.Inputs, "tolerance", 24), 1), 100)
 
 		spec := imgproc.BatchSpec{
 			Mode:           params.Action,
@@ -334,8 +357,20 @@ func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit 
 			})
 		})
 		if err != nil {
+			logger.Error("batch action failed", "component", "runner", "action", params.Action, "error", pluginapi.RedactString(err.Error()))
 			return pluginapi.RunResult{JobID: params.JobID}, err
 		}
+		if hist := imgproc.NewHistoryStore(dataDir); hist != nil {
+			_ = hist.Add(imgproc.HistoryItem{
+				ID:          params.JobID,
+				Operation:   params.Action,
+				Summary:     res.Summary,
+				OutputDir:   outDir,
+				FileCount:   len(items),
+				CompletedAt: time.Now(),
+			})
+		}
+		logger.Info("batch action completed", "component", "runner", "action", params.Action, "outputs", len(res.Outputs))
 		return pluginapi.RunResult{
 			JobID:   params.JobID,
 			Outputs: res.Outputs,
@@ -343,7 +378,8 @@ func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit 
 		}, nil
 
 	default:
-		return pluginapi.RunResult{JobID: params.JobID}, errors.New("unknown action")
+		logger.Warn("unknown action requested", "component", "runner", "action", params.Action)
+		return pluginapi.RunResult{JobID: params.JobID}, imgproc.ErrUnknownAction
 	}
 }
 
@@ -408,7 +444,7 @@ func parseBGRemoveMode(s string) imgproc.BGRemoveMode {
 	}
 }
 
-func main() {
+func runMain() int {
 	// Detach os.Stdout for JSON-RPC stdio so third-party/WASI libraries cannot corrupt framing.
 	rpcOut := os.Stdout
 	os.Stdout = os.Stderr
@@ -419,7 +455,8 @@ func main() {
 	}
 	live, err := imgui.NewLiveUI(dataDir)
 	if err != nil {
-		os.Exit(1)
+		fmt.Fprintf(os.Stderr, "mtools-plugin-image: init failed: %v\n", err)
+		return 1
 	}
 	defer func() { _ = live.Close(context.Background()) }()
 
@@ -430,6 +467,12 @@ func main() {
 	}
 	server := &imageServer{dataDir: dataDir}
 	if err := pluginapi.ServeLive(context.Background(), os.Stdin, rpcOut, identity, server, live); err != nil {
-		os.Exit(1)
+		fmt.Fprintf(os.Stderr, "mtools-plugin-image: serve failed: %v\n", err)
+		return 1
 	}
+	return 0
+}
+
+func main() {
+	os.Exit(runMain())
 }

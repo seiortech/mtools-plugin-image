@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -379,6 +380,166 @@ func validateDownloadURL(rawURL string, requireHTTPS bool) error {
 	return nil
 }
 
+// InstalledAIModelInfo describes an installed ONNX model or runtime library on disk.
+type InstalledAIModelInfo struct {
+	Kind      string // "u2net", "migan", "lama", "ort"
+	Name      string
+	Path      string
+	SizeBytes int64
+}
+
+// ListInstalledAIModels returns all discovered segmentation, inpainting, and ORT files.
+func ListInstalledAIModels(sharedToolsDir, dataDir, customSeg, customInpaint, customRT string) []InstalledAIModelInfo {
+	roots := resolveSearchRoots(sharedToolsDir, dataDir)
+	seen := make(map[string]struct{})
+	var out []InstalledAIModelInfo
+	add := func(kind, p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		st, err := os.Stat(p)
+		if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 {
+			return
+		}
+		key := caseFoldPath(p)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, InstalledAIModelInfo{
+			Kind:      kind,
+			Name:      filepath.Base(p),
+			Path:      p,
+			SizeBytes: st.Size(),
+		})
+	}
+
+	if customSeg != "" {
+		add("u2net", customSeg)
+	}
+	if customInpaint != "" {
+		add("inpaint", customInpaint)
+	}
+	if customRT != "" {
+		add("ort", customRT)
+	}
+	for _, root := range roots {
+		for _, sub := range []string{"models", ""} {
+			dir := root
+			if sub != "" {
+				dir = filepath.Join(root, sub)
+			}
+			add("u2net", filepath.Join(dir, "u2netp.onnx"))
+			add("u2net", filepath.Join(dir, "isnet-general-use.onnx"))
+			add("migan", filepath.Join(dir, "migan.onnx"))
+			add("lama", filepath.Join(dir, "lama_fp32.onnx"))
+			add("lama", filepath.Join(dir, "lama_512.onnx"))
+			if spec, err := platformONNXRuntimeSpec(runtime.GOOS, runtime.GOARCH); err == nil {
+				add("ort", filepath.Join(dir, spec.primaryName))
+			}
+		}
+	}
+	return out
+}
+
+// DeleteAIModelFile unloads active ONNX sessions (unlocking DLLs on Windows) and removes path.
+func DeleteAIModelFile(path string) error {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return ErrInvalidOutputDir
+	}
+	CloseAISession()
+	return os.Remove(path)
+}
+
+func resolveInpaintPresetFile(sharedToolsDir, dataDir, customModel string, preset InpaintModelPreset) string {
+	if customModel = strings.TrimSpace(customModel); customModel != "" && isRegularNonEmptyFile(customModel) {
+		return customModel
+	}
+	fileName := "lama_fp32.onnx"
+	if preset == InpaintPresetMIGAN {
+		fileName = "migan.onnx"
+	}
+	for _, root := range resolveSearchRoots(sharedToolsDir, dataDir) {
+		for _, cand := range []string{
+			filepath.Join(root, "models", fileName),
+			filepath.Join(root, fileName),
+		} {
+			if isRegularNonEmptyFile(cand) {
+				return cand
+			}
+		}
+	}
+	return ""
+}
+
+func safeHTTPClient(base *http.Client) *http.Client {
+	if base != nil {
+		return base
+	}
+	tr := &http.Transport{
+		ResponseHeaderTimeout: 30 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+	}
+	return &http.Client{
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 8 {
+				return fmt.Errorf("%w: too many redirects", ErrDownloadFailed)
+			}
+			if !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("%w: redirect downgraded from https", ErrDownloadFailed)
+			}
+			host := req.URL.Hostname()
+			if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()) {
+				return fmt.Errorf("%w: blocked redirect to local host", ErrDownloadFailed)
+			}
+			if strings.EqualFold(host, "localhost") {
+				return fmt.Errorf("%w: blocked redirect to localhost", ErrDownloadFailed)
+			}
+			return nil
+		},
+	}
+}
+
+func doHTTPWithRetry(ctx context.Context, client *http.Client, makeReq func() (*http.Request, error)) (*http.Response, error) {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		req, err := makeReq()
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s", ErrDownloadFailed, pluginapi.RedactString(err.Error()))
+		}
+		resp, err := client.Do(req)
+		if err == nil {
+			if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
+				return resp, nil
+			}
+			lastErr = fmt.Errorf("%w: HTTP %d", ErrDownloadFailed, resp.StatusCode)
+			_ = resp.Body.Close()
+		} else {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, err
+			}
+			lastErr = fmt.Errorf("%w: %s", ErrDownloadFailed, pluginapi.RedactString(err.Error()))
+		}
+		if attempt < 2 {
+			backoff := time.Duration(250*(1<<attempt)) * time.Millisecond
+			t := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return nil, ctx.Err()
+			case <-t.C:
+			}
+		}
+	}
+	return nil, lastErr
+}
+
 // FetchAIModel downloads u2netp.onnx (~4.7 MB) directly into <targetDir>/u2netp.onnx.
 // When cfg.ModelURL is empty, it tries DefaultU2NetModelURL and falls back to FallbackU2NetModelURL.
 func FetchAIModel(
@@ -407,23 +568,24 @@ func FetchAIModel(
 		}
 	}
 
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Minute}
-	}
+	client := safeHTTPClient(cfg.HTTPClient)
+	logger := pluginapi.LoggerFromContext(ctx)
 
 	var lastErr error
-	for _, u := range urls {
+	for idx, u := range urls {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
+		logger.Info("downloading AI segmentation model", "component", "models", "attempt", idx+1, "url", pluginapi.RedactURL(u))
 		finalPath, err := downloadModelFromURL(ctx, client, u, targetDir, cfg.ExpectedSHA256, progress)
 		if err == nil {
+			logger.Info("AI segmentation model ready", "component", "models", "file", filepath.Base(finalPath))
 			return finalPath, nil
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrChecksumMismatch) {
 			return "", err
 		}
+		logger.Warn("AI segmentation model mirror failed", "component", "models", "attempt", idx+1, "error", pluginapi.RedactString(err.Error()))
 		lastErr = err
 	}
 	return "", lastErr
@@ -435,7 +597,14 @@ func downloadModelFromURL(
 	modelURL, targetDir, expectedSHA256 string,
 	progress func(done, total float64, msg string),
 ) (string, error) {
-	return downloadNamedModelFromURL(ctx, client, modelURL, targetDir, "u2netp.onnx", expectedSHA256, MaxModelDownloadBytes, nil, progress)
+	return downloadNamedModelFromURL(
+		ctx, client, modelURL, targetDir, "u2netp.onnx", expectedSHA256, MaxModelDownloadBytes,
+		func(tmpPath string) error {
+			_, verr := inspectONNXModelIO(tmpPath)
+			return verr
+		},
+		progress,
+	)
 }
 
 func downloadNamedModelFromURL(
@@ -449,13 +618,11 @@ func downloadNamedModelFromURL(
 	if progress != nil {
 		progress(10, 100, fmt.Sprintf("Downloading %s...", fileName))
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, modelURL, nil)
+	resp, err := doHTTPWithRetry(ctx, client, func() (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, modelURL, nil)
+	})
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrDownloadFailed, err)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrDownloadFailed, err)
+		return "", err
 	}
 	defer resp.Body.Close()
 
@@ -501,9 +668,12 @@ func downloadNamedModelFromURL(
 				return "", werr
 			}
 			_, _ = hasher.Write(buf[:n])
-			if progress != nil && totalBytes > 0 && time.Since(lastEmit) >= 100*time.Millisecond {
+			if progress != nil && time.Since(lastEmit) >= 100*time.Millisecond {
 				lastEmit = time.Now()
-				pct := 10 + 85*(float64(written)/float64(totalBytes))
+				pct := 50.0
+				if totalBytes > 0 {
+					pct = 10 + 85*(float64(written)/float64(totalBytes))
+				}
 				progress(min(95, pct), 100, fmt.Sprintf("Downloading %s (%.1f MB)...", fileName, float64(written)/(1024*1024)))
 			}
 		}
@@ -511,7 +681,7 @@ func downloadNamedModelFromURL(
 			break
 		}
 		if rerr != nil {
-			return "", fmt.Errorf("%w: %v", ErrDownloadFailed, rerr)
+			return "", fmt.Errorf("%w: %s", ErrDownloadFailed, pluginapi.RedactString(rerr.Error()))
 		}
 	}
 
@@ -592,16 +762,15 @@ func FetchInpaintModel(
 		}
 	}
 
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Minute}
-	}
+	client := safeHTTPClient(cfg.HTTPClient)
+	logger := pluginapi.LoggerFromContext(ctx)
 
 	var lastErr error
-	for _, u := range urls {
+	for idx, u := range urls {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
+		logger.Info("downloading inpaint model", "component", "models", "preset", string(preset), "attempt", idx+1, "url", pluginapi.RedactURL(u))
 		finalPath, err := downloadNamedModelFromURL(
 			ctx, client, u, targetDir, fileName, cfg.ExpectedSHA256, MaxInpaintModelDownloadBytes,
 			func(tmpPath string) error {
@@ -611,17 +780,19 @@ func FetchInpaintModel(
 			progress,
 		)
 		if err == nil {
+			logger.Info("inpaint model ready", "component", "models", "file", filepath.Base(finalPath))
 			return finalPath, nil
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrChecksumMismatch) {
 			return "", err
 		}
+		logger.Warn("inpaint model mirror failed", "component", "models", "attempt", idx+1, "error", pluginapi.RedactString(err.Error()))
 		lastErr = err
 	}
 	return "", lastErr
 }
 
-// FetchInpaintModelAndRuntimePaths ensures both an inpainting ONNX model and the ONNX Runtime
+// FetchInpaintModelAndRuntimePaths ensures both the requested inpainting ONNX model and the ONNX Runtime
 // shared library are installed, skipping whichever component is already resolved.
 func FetchInpaintModelAndRuntimePaths(
 	ctx context.Context,
@@ -645,9 +816,12 @@ func FetchInpaintModelAndRuntimePaths(
 		return "", "", err
 	}
 
-	modelPath, runtimePath = ResolveInpaintModelComponentsIn(sharedToolsDir, dataDir, customModel, customRuntime)
+	_, runtimePath = ResolveInpaintModelComponentsIn(sharedToolsDir, dataDir, customModel, customRuntime)
+	modelPath = resolveInpaintPresetFile(sharedToolsDir, dataDir, customModel, preset)
 
+	ortDownloaded := false
 	if !cfg.SkipORT && runtimePath == "" {
+		ortDownloaded = true
 		runtimePath, err = FetchONNXRuntime(ctx, modelsDir, cfg, func(done, total float64, msg string) {
 			if progress != nil && total > 0 {
 				progress((done/total)*40, 100, msg)
@@ -661,7 +835,7 @@ func FetchInpaintModelAndRuntimePaths(
 	if modelPath == "" {
 		base := 0.0
 		span := 100.0
-		if !cfg.SkipORT {
+		if ortDownloaded {
 			base = 40.0
 			span = 60.0
 		}
@@ -713,22 +887,23 @@ func FetchONNXRuntime(
 		return "", err
 	}
 
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Minute}
-	}
+	client := safeHTTPClient(cfg.HTTPClient)
+	logger := pluginapi.LoggerFromContext(ctx)
 
 	if progress != nil {
 		progress(5, 100, "Connecting to ONNX Runtime package...")
 	}
 
+	logger.Info("downloading ONNX runtime", "component", "models", "url", pluginapi.RedactURL(nugetURL))
 	primaryPath, err := fetchONNXRuntimeFromNuGet(ctx, client, nugetURL, targetDir, spec, cfg.ExpectedRuntimeSHA256, progress)
 	if err == nil {
+		logger.Info("ONNX runtime ready", "component", "models", "file", filepath.Base(primaryPath))
 		if progress != nil {
 			progress(100, 100, "ONNX Runtime ready")
 		}
 		return primaryPath, nil
 	}
+	logger.Warn("NuGet ONNX runtime fetch failed", "component", "models", "error", pluginapi.RedactString(err.Error()))
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrChecksumMismatch) {
 		return "", err
 	}
@@ -826,16 +1001,18 @@ func fetchONNXRuntimeFromNuGet(
 		return "", fmt.Errorf("%w: package missing %s", ErrDownloadFailed, spec.primaryEntry)
 	}
 
-	// 4. Extract primary library (+ optional companion on Linux/Windows) via exact byte ranges.
-	if err := extractZIPRangeEntry(ctx, client, nupkgURL, archiveSize, primaryEntry, filepath.Join(targetDir, spec.primaryName), spec, expectedSHA256, true, progress); err != nil {
-		return "", err
-	}
+	// 4. Extract companion first (if present) then primary library via exact byte ranges,
+	// unloading any loaded ONNX Runtime first so Windows does not lock onnxruntime.dll.
+	CloseAISession()
 	if spec.companionEntry != "" {
 		if compEntry, ok := entries[spec.companionEntry]; ok {
-			if err := extractZIPRangeEntry(ctx, client, nupkgURL, archiveSize, compEntry, filepath.Join(targetDir, spec.companionName), spec, "", false, nil); err != nil {
+			if err := extractZIPRangeEntry(ctx, client, nupkgURL, archiveSize, compEntry, filepath.Join(targetDir, spec.companionName), spec, "", true, nil); err != nil {
 				return "", err
 			}
 		}
+	}
+	if err := extractZIPRangeEntry(ctx, client, nupkgURL, archiveSize, primaryEntry, filepath.Join(targetDir, spec.primaryName), spec, expectedSHA256, true, progress); err != nil {
+		return "", err
 	}
 	return filepath.Join(targetDir, spec.primaryName), nil
 }
@@ -932,8 +1109,8 @@ func findZIPEOCD(tail []byte, archiveSize int64) (cdOff uint64, cdSize uint64, e
 		}
 		size := uint64(binary.LittleEndian.Uint32(tail[i+12 : i+16]))
 		off := uint64(binary.LittleEndian.Uint32(tail[i+16 : i+20]))
-		if size == 0 || size > maxZipCentralDirBytes || off+size > uint64(archiveSize) {
-			return 0, 0, fmt.Errorf("%w: invalid ZIP central directory bounds", ErrDownloadFailed)
+		if size == 0 || size == 0xffffffff || off == 0xffffffff || size > maxZipCentralDirBytes || off+size > uint64(archiveSize) {
+			continue
 		}
 		return off, size, nil
 	}
@@ -1122,27 +1299,28 @@ func extractRuntimeFromFullHTTPStream(
 		return "", fmt.Errorf("%w: package missing %s", ErrDownloadFailed, spec.primaryEntry)
 	}
 
+	CloseAISession()
+	if companionFile != nil {
+		crc, oerr := companionFile.Open()
+		if oerr != nil {
+			return "", fmt.Errorf("%w: %s", ErrDownloadFailed, pluginapi.RedactString(oerr.Error()))
+		}
+		cerr := writeVerifiedRuntimeFile(ctx, crc, int64(companionFile.UncompressedSize64), companionFile.CRC32, true, filepath.Join(targetDir, spec.companionName), spec, "", true, nil)
+		_ = crc.Close()
+		if cerr != nil {
+			return "", cerr
+		}
+	}
+
 	rc, err := primaryFile.Open()
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrDownloadFailed, err)
+		return "", fmt.Errorf("%w: %s", ErrDownloadFailed, pluginapi.RedactString(err.Error()))
 	}
 	finalPath := filepath.Join(targetDir, spec.primaryName)
 	err = writeVerifiedRuntimeFile(ctx, rc, int64(primaryFile.UncompressedSize64), primaryFile.CRC32, true, finalPath, spec, expectedSHA256, true, progress)
 	_ = rc.Close()
 	if err != nil {
 		return "", err
-	}
-
-	if companionFile != nil {
-		crc, oerr := companionFile.Open()
-		if oerr != nil {
-			return "", fmt.Errorf("%w: %v", ErrDownloadFailed, oerr)
-		}
-		cerr := writeVerifiedRuntimeFile(ctx, crc, int64(companionFile.UncompressedSize64), companionFile.CRC32, true, filepath.Join(targetDir, spec.companionName), spec, "", false, nil)
-		_ = crc.Close()
-		if cerr != nil {
-			return "", cerr
-		}
 	}
 	return finalPath, nil
 }
@@ -1275,7 +1453,9 @@ func FetchAIModelAndRuntimePaths(
 
 	modelPath, runtimePath = ResolveAIModelComponentsIn(sharedToolsDir, dataDir, customModel, customRuntime)
 
+	ortDownloaded := false
 	if !cfg.SkipORT && runtimePath == "" {
+		ortDownloaded = true
 		runtimePath, err = FetchONNXRuntime(ctx, modelsDir, cfg, func(done, total float64, msg string) {
 			if progress != nil && total > 0 {
 				progress((done/total)*60, 100, msg)
@@ -1289,7 +1469,7 @@ func FetchAIModelAndRuntimePaths(
 	if modelPath == "" {
 		base := 0.0
 		span := 100.0
-		if !cfg.SkipORT {
+		if ortDownloaded {
 			base = 60.0
 			span = 40.0
 		}

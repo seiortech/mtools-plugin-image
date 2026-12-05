@@ -145,13 +145,27 @@ func dilateMask(mask []uint8, w, h, r int) []uint8 {
 	if r <= 0 {
 		return mask
 	}
-	tmp := make([]uint8, w*h)
+	minX, minY, maxX, maxY, ok := maskBoundingBox(mask, w, h)
+	if !ok {
+		return make([]uint8, w*h)
+	}
+	rx0 := max(0, minX-r)
+	ry0 := max(0, minY-r)
+	rx1 := min(w-1, maxX+r)
+	ry1 := min(h-1, maxY+r)
+	rw := rx1 - rx0 + 1
+	rh := ry1 - ry0 + 1
+
+	tmp := make([]uint8, rw*rh)
 	out := make([]uint8, w*h)
-	for y := 0; y < h; y++ {
-		row := y * w
-		for x := 0; x < w; x++ {
-			x0 := max(0, x-r)
-			x1 := min(w-1, x+r)
+	for ly := 0; ly < rh; ly++ {
+		gy := ry0 + ly
+		row := gy * w
+		tRow := ly * rw
+		for lx := 0; lx < rw; lx++ {
+			gx := rx0 + lx
+			x0 := max(0, gx-r)
+			x1 := min(w-1, gx+r)
 			var m uint8
 			for kx := x0; kx <= x1; kx++ {
 				if mask[row+kx] > m {
@@ -161,24 +175,25 @@ func dilateMask(mask []uint8, w, h, r int) []uint8 {
 					}
 				}
 			}
-			tmp[row+x] = m
+			tmp[tRow+lx] = m
 		}
 	}
-	for y := 0; y < h; y++ {
-		y0 := max(0, y-r)
-		y1 := min(h-1, y+r)
-		row := y * w
-		for x := 0; x < w; x++ {
+	for ly := 0; ly < rh; ly++ {
+		gy := ry0 + ly
+		y0 := max(0, ly-r)
+		y1 := min(rh-1, ly+r)
+		outRow := gy * w
+		for lx := 0; lx < rw; lx++ {
 			var m uint8
 			for ky := y0; ky <= y1; ky++ {
-				if tmp[ky*w+x] > m {
-					m = tmp[ky*w+x]
+				if tmp[ky*rw+lx] > m {
+					m = tmp[ky*rw+lx]
 					if m == 255 {
 						break
 					}
 				}
 			}
-			out[row+x] = m
+			out[outRow+rx0+lx] = m
 		}
 	}
 	return out
@@ -471,11 +486,11 @@ func InpaintTelea(ctx context.Context, src image.Image, mask []uint8, radius int
 			nt := solveEikonal(nx, ny)
 			if nt < dist[nIdx] {
 				dist[nIdx] = nt
+				if flags[nIdx] == stateUnknown {
+					flags[nIdx] = stateBand
+				}
+				heap.Push(&pq, fmmNode{idx: nIdx, t: dist[nIdx]})
 			}
-			if flags[nIdx] == stateUnknown {
-				flags[nIdx] = stateBand
-			}
-			heap.Push(&pq, fmmNode{idx: nIdx, t: dist[nIdx]})
 		}
 	}
 
@@ -521,6 +536,9 @@ func InpaintPatchMatch(ctx context.Context, src image.Image, mask []uint8, patch
 	validSrc := make([]bool, rw*rh)
 	var srcCenters []int
 	for ly := patchRadius; ly < rh-patchRadius; ly++ {
+		if ly&31 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		gy := ry0 + ly
 		for lx := patchRadius; lx < rw-patchRadius; lx++ {
 			gx := rx0 + lx
@@ -595,6 +613,13 @@ func InpaintPatchMatch(ctx context.Context, src image.Image, mask []uint8, patch
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		if iter > 0 {
+			for _, idx := range holePixels {
+				lx, ly := idx%rw, idx/rw
+				p := nnf[idx]
+				nnfErr[idx] = patchSSD(lx, ly, p%rw, p/rw)
+			}
+		}
 		start, end, step := 0, len(holePixels), 1
 		if iter%2 == 1 {
 			start, end, step = len(holePixels)-1, -1, -1
@@ -662,6 +687,7 @@ func InpaintPatchMatch(ctx context.Context, src image.Image, mask []uint8, patch
 			work.Pix[dstOff] = work.Pix[srcOff]
 			work.Pix[dstOff+1] = work.Pix[srcOff+1]
 			work.Pix[dstOff+2] = work.Pix[srcOff+2]
+			work.Pix[dstOff+3] = work.Pix[srcOff+3]
 		}
 	}
 
@@ -671,7 +697,7 @@ func InpaintPatchMatch(ctx context.Context, src image.Image, mask []uint8, patch
 		gy := ry0 + ly
 		mRow := gy * w
 		dstRow := gy * out.Stride
-		wrkRow := ly*0 + gy*work.Stride
+		wrkRow := gy * work.Stride
 		for lx := 0; lx < rw; lx++ {
 			gx := rx0 + lx
 			if mask[mRow+gx] > 127 {
@@ -680,6 +706,7 @@ func InpaintPatchMatch(ctx context.Context, src image.Image, mask []uint8, patch
 				out.Pix[do] = work.Pix[wo]
 				out.Pix[do+1] = work.Pix[wo+1]
 				out.Pix[do+2] = work.Pix[wo+2]
+				out.Pix[do+3] = work.Pix[wo+3]
 			}
 		}
 	}

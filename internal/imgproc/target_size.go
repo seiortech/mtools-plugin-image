@@ -8,6 +8,7 @@ import (
 	"math"
 
 	"github.com/disintegration/imaging"
+	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
 // EncodeWithinTargetBytes encodes img to format. When maxBytes > 0, it binary-searches
@@ -45,8 +46,12 @@ func EncodeWithinTargetBytesWithOptions(
 	}
 
 	srcImg := img
+	preFlattened := false
 	if format == FormatJPG && !isOpaqueImage(srcImg) {
 		srcImg = FlattenOpaque(srcImg, color.RGBA{R: 255, G: 255, B: 255, A: 255})
+		preFlattened = true
+	} else if format == FormatJPG {
+		preFlattened = true
 	}
 
 	var buf bytes.Buffer
@@ -56,8 +61,10 @@ func EncodeWithinTargetBytesWithOptions(
 		}
 		buf.Reset()
 		if err := EncodeImageWithOptions(&buf, src, format, EncodeOptions{
-			Quality:     q,
-			FastPreview: opts.FastPreview,
+			Quality:         q,
+			FastPreview:     opts.FastPreview,
+			SkipOpaqueCheck: preFlattened,
+			ForTargetSearch: true,
 		}); err != nil {
 			return nil, err
 		}
@@ -74,8 +81,9 @@ func EncodeWithinTargetBytesWithOptions(
 
 	// Binary search quality for lossy formats.
 	var bestUnder []byte
-	if format != FormatPNG {
-		lo, hi := 10, initialQuality-1
+	minQ := min(10, initialQuality)
+	if format != FormatPNG && format != FormatGIF && format != FormatBMP && format != FormatTIFF && format != FormatICO {
+		lo, hi := minQ, initialQuality-1
 		for lo <= hi {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -93,11 +101,13 @@ func EncodeWithinTargetBytesWithOptions(
 			}
 		}
 		if len(bestUnder) > 0 {
+			pluginapi.LoggerFromContext(ctx).Debug("target size reached via quality search", "component", "target_size", "format", string(format), "bytes", len(bestUnder))
 			return bestUnder, nil
 		}
 	}
 
 	if !autoDownscale {
+		pluginapi.LoggerFromContext(ctx).Warn("target size unreachable without downscale", "component", "target_size", "format", string(format), "max_bytes", maxBytes)
 		return nil, ErrTargetUnreachable
 	}
 
@@ -109,20 +119,26 @@ func EncodeWithinTargetBytesWithOptions(
 		filter = imaging.Linear
 	}
 
-	q := 10
-	if format == FormatPNG {
+	q := minQ
+	if format == FormatPNG || format == FormatGIF || format == FormatBMP || format == FormatTIFF || format == FormatICO {
 		q = initialQuality
 	}
-	for step := 0; step < 10; step++ {
+	prevW, prevH := origW, origH
+	for step := 0; step < 16; step++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		scale := math.Pow(0.85, float64(step+1))
-		nw := int(math.Round(float64(origW) * scale))
-		nh := int(math.Round(float64(origH) * scale))
-		if nw < 32 || nh < 32 {
-			break
+		nw := max(1, int(math.Round(float64(origW)*scale)))
+		nh := max(1, int(math.Round(float64(origH)*scale)))
+		if nw == prevW && nh == prevH {
+			if nw <= 1 && nh <= 1 {
+				break
+			}
+			nw = max(1, nw-1)
+			nh = max(1, nh-1)
 		}
+		prevW, prevH = nw, nh
 		cur := imaging.Resize(srcImg, nw, nh, filter)
 		cand, err := encodeBuf(cur, q)
 		if err != nil {
@@ -130,8 +146,7 @@ func EncodeWithinTargetBytesWithOptions(
 		}
 		if int64(len(cand)) <= maxBytes {
 			best := append([]byte(nil), cand...)
-			// If lossy, refine quality back up at this resolution (q was already tested).
-			if format != FormatPNG {
+			if format != FormatPNG && format != FormatGIF && format != FormatBMP && format != FormatTIFF && format != FormatICO {
 				lo, hi := q+1, initialQuality
 				for lo <= hi {
 					mid := (lo + hi) / 2
@@ -147,8 +162,13 @@ func EncodeWithinTargetBytesWithOptions(
 					}
 				}
 			}
+			pluginapi.LoggerFromContext(ctx).Debug("target size reached via downscale", "component", "target_size", "format", string(format), "step", step+1, "w", nw, "h", nh, "bytes", len(best))
 			return best, nil
 		}
+		if nw <= 1 && nh <= 1 {
+			break
+		}
 	}
+	pluginapi.LoggerFromContext(ctx).Warn("target size unreachable after downscale", "component", "target_size", "format", string(format), "max_bytes", maxBytes)
 	return nil, ErrTargetUnreachable
 }

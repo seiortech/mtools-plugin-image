@@ -21,6 +21,7 @@ func (u *LiveUI) buildEditStageLocked() pluginapi.UINode {
 		{"brush", "brush", u.t("edit.tool_brush")},
 		{"fill", "bucket", u.t("edit.tool_fill")},
 		{"text", "type", u.t("edit.tool_text")},
+		{"callout", "plus", u.t("edit.tool_callout")},
 		{"redact", "redact", u.t("edit.tool_redact")},
 		{"shape", "shapes", u.t("edit.tool_shape")},
 		{"clone", "stamp", u.t("edit.tool_clone")},
@@ -46,34 +47,36 @@ func (u *LiveUI) buildEditStageLocked() pluginapi.UINode {
 
 	stripRight := []pluginapi.UINode{
 		liveNode("btn.edit_undo", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+			Label:    u.t("edit.undo"),
 			Icon:     "undo",
 			IconOnly: true,
 			Variant:  "secondary",
-			Width:    30,
-			Height:   30,
-			Disabled: !it.Edits.CanUndo(),
+			Width:    36,
+			Height:   36,
+			Disabled: !it.Edits.CanUndo() || u.running,
 			Tooltip:  u.t("edit.undo"),
 		}),
 		liveNode("btn.edit_redo", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+			Label:    u.t("edit.redo"),
 			Icon:     "redo",
 			IconOnly: true,
 			Variant:  "secondary",
-			Width:    30,
-			Height:   30,
-			Disabled: !it.Edits.CanRedo(),
+			Width:    36,
+			Height:   36,
+			Disabled: !it.Edits.CanRedo() || u.running,
 			Tooltip:  u.t("edit.redo"),
 		}),
 		liveNode("btn.edit_compare", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 			Label:    u.t("edit.compare"),
 			Variant:  boolVariant(u.editCompare),
 			Selected: u.editCompare,
-			Height:   30,
+			Height:   36,
 		}),
 		liveNode("btn.edit_reset", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 			Label:    u.t("edit.reset"),
 			Variant:  "ghost",
-			Height:   30,
-			Disabled: !it.Edits.HasEdits() && len(u.pendingMaskStrokes) == 0,
+			Height:   36,
+			Disabled: (!it.Edits.HasEdits() && len(u.pendingMaskStrokes) == 0) || u.running,
 		}),
 	}
 
@@ -131,7 +134,7 @@ func (u *LiveUI) buildEditStageLocked() pluginapi.UINode {
 		ops = append(ops, pluginapi.UICanvasOp{
 			Kind:   "stroke_path",
 			Color:  col,
-			Width:  max(2.0, st.DiameterFrac*float64(min(aw, ah))),
+			Width:  clampFloat(st.DiameterFrac*float64(min(aw, ah)), 2.0, 256.0),
 			Points: pts,
 		})
 	}
@@ -219,14 +222,15 @@ func (u *LiveUI) buildEditStageLocked() pluginapi.UINode {
 				Label:    u.t("edit.peek_original"),
 				Variant:  boolVariant(u.editHoldOriginal),
 				Selected: u.editHoldOriginal,
-				Height:   26,
+				Height:   36,
 			}),
 			liveNode("btn.fullscreen_after", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+				Label:    u.t("preview.fullscreen_after"),
 				Icon:     "maximize",
 				IconOnly: true,
 				Variant:  "ghost",
-				Width:    26,
-				Height:   26,
+				Width:    36,
+				Height:   36,
 				Tooltip:  u.t("preview.fullscreen_after"),
 			}),
 		),
@@ -284,6 +288,7 @@ func (u *LiveUI) buildEditStageLocked() pluginapi.UINode {
 		Gap:         10,
 		Justify:     "center",
 		Align:       "center",
+		Wrap:        true,
 		NoFillWidth: true,
 		PaddingV:    6,
 		PaddingH:    12,
@@ -297,25 +302,33 @@ func (u *LiveUI) buildEditStageLocked() pluginapi.UINode {
 			SingleLine: true,
 		}),
 		liveNode("btn.zoom_out", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+			Label:    u.t("preview.zoom_out"),
 			Icon:     "zoom-out",
 			IconOnly: true,
 			Variant:  "ghost",
-			Height:   28,
-			Width:    28,
+			Height:   36,
+			Width:    36,
 			Disabled: u.previewZoom <= minPreviewZoom+0.01,
 			Tooltip:  u.t("preview.zoom_out"),
 		}),
-		liveNode("btn.zoom_fit", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: zoomLabel, Variant: "ghost", Height: 28}),
+		liveNode("btn.zoom_fit", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: zoomLabel, Variant: "ghost", Height: 36}),
 		liveNode("btn.zoom_in", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+			Label:    u.t("preview.zoom_in"),
 			Icon:     "zoom-in",
 			IconOnly: true,
 			Variant:  "ghost",
-			Height:   28,
-			Width:    28,
+			Height:   36,
+			Width:    36,
 			Disabled: u.previewZoom >= maxPreviewZoom-0.01,
 			Tooltip:  u.t("preview.zoom_in"),
 		}),
 	)
+
+	stageChildren := []pluginapi.UINode{actionStrip}
+	if u.editPreviewErr != "" {
+		stageChildren = append(stageChildren, statusBox("edit.error", "danger", u.t("status.error", u.editPreviewErr)))
+	}
+	stageChildren = append(stageChildren, stageBody, navRow)
 
 	return liveNode("stage.scroll", pluginapi.UINodeScroll, pluginapi.UIContainerProps{
 		Gap:         12,
@@ -327,7 +340,7 @@ func (u *LiveUI) buildEditStageLocked() pluginapi.UINode {
 		TrackScroll: true,
 		Justify:     "start",
 		Align:       "center",
-	}, actionStrip, stageBody, navRow)
+	}, stageChildren...)
 }
 
 func (u *LiveUI) editCanvasInteractionProps(aw, ah int) (interactive, clickable bool, dragMode, brushCol string, brushW float64) {
@@ -378,6 +391,8 @@ func (u *LiveUI) editCanvasInteractionProps(aw, ah int) (interactive, clickable 
 			dm = "arrow"
 		}
 		return true, false, dm, colWithAlpha, clampFloat(float64(u.editShapeStroke), 2, 24)
+	case "callout":
+		return false, true, "", "", 0
 	default:
 		_ = aw
 		_ = ah
@@ -466,12 +481,12 @@ func (u *LiveUI) buildEditControlsLocked() []pluginapi.UINode {
 					Label:    u.t("edit.erase_apply"),
 					Variant:  "primary",
 					Icon:     "wand",
-					Disabled: len(u.pendingMaskStrokes) == 0,
+					Disabled: len(u.pendingMaskStrokes) == 0 || (u.editInpaintEngine == imgproc.InpaintEngineAI && !u.inpaintModelReady) || u.running,
 				}),
 				liveNode("btn.edit_mask_clear", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 					Label:    u.t("edit.mask_clear"),
 					Variant:  "ghost",
-					Disabled: len(u.pendingMaskStrokes) == 0,
+					Disabled: len(u.pendingMaskStrokes) == 0 || u.running,
 				}),
 			),
 		)
@@ -547,7 +562,8 @@ func (u *LiveUI) buildEditControlsLocked() []pluginapi.UINode {
 		case "gradient":
 			nodes = append(nodes, u.buildColorPickerControlsLocked()...)
 			nodes = append(nodes,
-				liveNode("edit.color2_hex", pluginapi.UINodeTextInput, pluginapi.UITextInputProps{Placeholder: "#4A5D45 (End Color)", Value: u.editColor2Hex}),
+				liveNode("lbl.edit_color2_hex", pluginapi.UINodeText, pluginapi.UITextProps{Text: u.t("bg.grad_hex2"), FontSize: 12, FontWeight: 500}),
+				liveNode("edit.color2_hex", pluginapi.UINodeTextInput, pluginapi.UITextInputProps{Placeholder: "#4A5D45", Value: u.editColor2Hex}),
 				liveNode("edit.grad_angle", pluginapi.UINodeSelect, pluginapi.UISelectProps{
 					Label: u.t("edit.grad_angle"),
 					Value: fmt.Sprintf("%d", u.editGradAngle),
@@ -587,6 +603,7 @@ func (u *LiveUI) buildEditControlsLocked() []pluginapi.UINode {
 
 	case "text":
 		nodes = append(nodes,
+			liveNode("lbl.edit_text_draft", pluginapi.UINodeText, pluginapi.UITextProps{Text: u.t("edit.text_label"), FontSize: 12, FontWeight: 500}),
 			liveNode("edit.text_draft", pluginapi.UINodeTextInput, pluginapi.UITextInputProps{
 				Placeholder: u.t("edit.text_placeholder"),
 				Value:       u.editTextDraft,
@@ -616,6 +633,21 @@ func (u *LiveUI) buildEditControlsLocked() []pluginapi.UINode {
 				Variant:  "primary",
 				Icon:     "plus",
 				Disabled: strings.TrimSpace(u.editTextDraft) == "",
+			}),
+		)
+		nodes = append(nodes, u.buildColorPickerControlsLocked()...)
+
+	case "callout":
+		nodes = append(nodes,
+			liveNode("edit.callout_hint", pluginapi.UINodeText, pluginapi.UITextProps{
+				Text:     u.t("edit.callout_hint", max(u.editCalloutNext, 1)),
+				Variant:  "muted",
+				FontSize: 12,
+			}),
+			liveNode("lbl.edit_callout_text", pluginapi.UINodeText, pluginapi.UITextProps{Text: u.t("edit.callout_label"), FontSize: 12, FontWeight: 500}),
+			liveNode("edit.text_draft", pluginapi.UINodeTextInput, pluginapi.UITextInputProps{
+				Placeholder: u.t("edit.callout_placeholder"),
+				Value:       u.editTextDraft,
 			}),
 		)
 		nodes = append(nodes, u.buildColorPickerControlsLocked()...)
@@ -780,10 +812,13 @@ func (u *LiveUI) buildEditControlsLocked() []pluginapi.UINode {
 				Extensions: imageExtensions,
 			}))
 		} else {
-			nodes = append(nodes, liveNode("edit.wm_text", pluginapi.UINodeTextInput, pluginapi.UITextInputProps{
-				Placeholder: "mtools",
-				Value:       wm.Text,
-			}))
+			nodes = append(nodes,
+				liveNode("lbl.edit_wm_text", pluginapi.UINodeText, pluginapi.UITextProps{Text: u.t("edit.wm_text_label"), FontSize: 12, FontWeight: 500}),
+				liveNode("edit.wm_text", pluginapi.UINodeTextInput, pluginapi.UITextInputProps{
+					Placeholder: "mtools",
+					Value:       wm.Text,
+				}),
+			)
 		}
 		nodes = append(nodes,
 			liveNode("edit.wm_placement", pluginapi.UINodeSelect, pluginapi.UISelectProps{
@@ -822,25 +857,43 @@ func (u *LiveUI) buildEditControlsLocked() []pluginapi.UINode {
 		)
 	}
 
-	// Compact Edit Stack Ledger
-	if it := u.currentItemLocked(); it != nil && len(it.Edits.ActiveOps()) > 0 {
+	// Scrollable Edit Stack Ledger (all ops up to Cursor, including hidden ones)
+	if it := u.currentItemLocked(); it != nil && it.Edits.Cursor > 0 && len(it.Edits.Ops) > 0 {
+		limit := min(it.Edits.Cursor, len(it.Edits.Ops))
+		ops := it.Edits.Ops[:limit]
 		nodes = append(nodes, dividerNode("div.edit_hist"))
 		nodes = append(nodes, liveNode("edit.hist_hdr", pluginapi.UINodeText, pluginapi.UITextProps{
-			Text:       fmt.Sprintf("%s (%d)", u.t("edit.layers"), len(it.Edits.ActiveOps())),
+			Text:       fmt.Sprintf("%s (%d)", u.t("edit.layers"), limit),
 			FontSize:   13,
 			FontWeight: 700,
 		}))
-		ops := it.Edits.ActiveOps()
-		start := max(0, len(ops)-6)
-		for i := len(ops) - 1; i >= start; i-- {
+		var histRows []pluginapi.UINode
+		for i := len(ops) - 1; i >= 0; i-- {
 			op := ops[i]
-			nodes = append(nodes, liveNode("edit.hist.row."+op.ID, pluginapi.UINodeRow, pluginapi.UIContainerProps{
+			visIcon := "eye"
+			visTip := u.t("edit.layer_hide")
+			if op.Hidden {
+				visIcon = "eye-off"
+				visTip = u.t("edit.layer_show")
+			}
+			histRows = append(histRows, liveNode("edit.hist.row."+op.ID, pluginapi.UINodeRow, pluginapi.UIContainerProps{
 				Gap:        6,
 				Padding:    6,
 				Surface:    "ground",
 				BorderSize: 1,
 				Align:      "center",
 			},
+				liveNode("btn.edit_vis."+op.ID, pluginapi.UINodeButton, pluginapi.UIButtonProps{
+					Label:    visTip,
+					Icon:     visIcon,
+					IconOnly: true,
+					Variant:  "ghost",
+					Width:    36,
+					Height:   36,
+					Selected: op.Hidden,
+					Disabled: u.running,
+					Tooltip:  visTip,
+				}),
 				liveNode("edit.hist.lbl."+op.ID, pluginapi.UINodeText, pluginapi.UITextProps{
 					Text:       safeUIText(op.Label, 64),
 					FontSize:   12,
@@ -848,15 +901,21 @@ func (u *LiveUI) buildEditControlsLocked() []pluginapi.UINode {
 					Grow:       true,
 				}),
 				liveNode("edit.hist.rm."+op.ID, pluginapi.UINodeButton, pluginapi.UIButtonProps{
+					Label:    u.t("action.remove"),
 					Icon:     "trash",
 					IconOnly: true,
 					Variant:  "danger",
-					Width:    24,
-					Height:   24,
+					Width:    36,
+					Height:   36,
+					Disabled: u.running,
 					Tooltip:  u.t("action.remove"),
 				}),
 			))
 		}
+		nodes = append(nodes, liveNode("edit.hist_scroll", pluginapi.UINodeScroll, pluginapi.UIContainerProps{
+			Gap:    6,
+			Height: 180,
+		}, histRows...))
 	}
 
 	return nodes
@@ -870,21 +929,32 @@ func (u *LiveUI) buildColorPickerControlsLocked() []pluginapi.UINode {
 			FontWeight: 700,
 		}),
 	}
-	if u.paletteAsset != "" {
-		nodes = append(nodes, liveNode("edit.palette.canvas", pluginapi.UINodeCanvas, pluginapi.UICanvasProps{
-			Width:       280,
-			Height:      64,
-			Src:         "asset:" + u.paletteAsset,
-			BorderWidth: 1,
-			BorderToken: "ink",
-			Clickable:   true,
+	var swatchNodes []pluginapi.UINode
+	for _, hex := range editPaletteHexes {
+		sel := strings.EqualFold(u.editColorHex, hex)
+		v := "ghost"
+		if sel {
+			v = "primary"
+		}
+		swatchNodes = append(swatchNodes, liveNode("btn.edit_swatch."+strings.TrimPrefix(strings.ToLower(hex), "#"), pluginapi.UINodeButton, pluginapi.UIButtonProps{
+			Label:    hex,
+			Variant:  v,
+			Selected: sel,
+			Height:   28,
 		}))
 	}
+	nodes = append(nodes, liveNode("edit.swatches", pluginapi.UINodeRow, pluginapi.UIContainerProps{
+		Gap:   4,
+		Wrap:  true,
+		Width: 280,
+	}, swatchNodes...))
+
 	hexVal := u.editColorHex
 	if u.editColorInput != "" {
 		hexVal = u.editColorInput
 	}
 	nodes = append(nodes,
+		liveNode("lbl.edit_color_hex", pluginapi.UINodeText, pluginapi.UITextProps{Text: u.t("edit.color_hex_label"), FontSize: 12, FontWeight: 500}),
 		liveNode("edit.color_row", pluginapi.UINodeRow, pluginapi.UIContainerProps{Gap: 6, Align: "center"},
 			liveNode("edit.color_hex", pluginapi.UINodeTextInput, pluginapi.UITextInputProps{
 				Placeholder: "#D93829",
@@ -892,22 +962,19 @@ func (u *LiveUI) buildColorPickerControlsLocked() []pluginapi.UINode {
 				Grow:        true,
 			}),
 			liveNode("btn.edit_eyedropper", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+				Label:    u.t("edit.eyedropper"),
 				Icon:     "droplet",
 				IconOnly: true,
 				Variant:  boolVariant(u.editEyedropper),
 				Selected: u.editEyedropper,
-				Width:    32,
-				Height:   32,
+				Width:    36,
+				Height:   36,
 				Tooltip:  u.t("edit.eyedropper"),
 			}),
 		),
 	)
 	if u.editColorErr != "" {
-		nodes = append(nodes, liveNode("edit.color_err", pluginapi.UINodeText, pluginapi.UITextProps{
-			Text:     u.editColorErr,
-			Variant:  "danger",
-			FontSize: 11,
-		}))
+		nodes = append(nodes, statusBox("edit.color_err", "danger", u.t("status.error", u.editColorErr)))
 	}
 	return nodes
 }

@@ -20,9 +20,10 @@ require (
 	github.com/ebitengine/purego v0.11.1 // indirect
 	github.com/egoist/mygo v0.11.1 // indirect
 	github.com/go-text/typesetting v0.3.5 // indirect
+	github.com/stretchr/testify v1.12.1 // indirect
 	github.com/tdewolff/parse/v2 v2.8.20 // indirect
 	github.com/tetratelabs/wazero v1.12.0 // indirect
-	golang.org/x/net v0.59.0 // indirect
+	golang.org/x/net v0.61.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 )

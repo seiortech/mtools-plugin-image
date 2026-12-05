@@ -18,7 +18,7 @@
         {
           "id": "resize_crop",
           "label": "Resize & Crop",
-          "fields": ["input_files", "width", "height", "resize_mode", "format", "quality", "output_dir"],
+          "fields": ["input_files", "width", "height", "percent", "resize_mode", "format", "quality", "output_dir"],
           "action": "resize_crop"
         },
         {
@@ -58,6 +58,10 @@
             { "label": "PNG", "value": "png" },
             { "label": "JPG", "value": "jpg" },
             { "label": "SVG", "value": "svg" },
+            { "label": "GIF", "value": "gif" },
+            { "label": "BMP", "value": "bmp" },
+            { "label": "TIFF", "value": "tiff" },
+            { "label": "ICO", "value": "ico" },
             { "label": "Keep Original", "value": "original" }
           ]
         },
@@ -84,6 +88,12 @@
           "kind": "text",
           "label": "Height (px)",
           "default": "0"
+        },
+        {
+          "id": "percent",
+          "kind": "text",
+          "label": "Scale (%)",
+          "default": "50"
         },
         {
           "id": "resize_mode",
@@ -155,7 +165,7 @@
         {
           "id": "resize_crop",
           "label": "Resize & Crop",
-          "inputs": ["input_files", "width", "height", "resize_mode", "format", "quality", "output_dir"]
+          "inputs": ["input_files", "width", "height", "percent", "resize_mode", "format", "quality", "output_dir"]
         },
         {
           "id": "strip_exif",

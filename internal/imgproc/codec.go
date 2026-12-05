@@ -2,9 +2,11 @@ package imgproc
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/color"
+	"image/gif"
 	"image/jpeg"
 	"image/png"
 	"io"
@@ -19,6 +21,8 @@ import (
 	"github.com/srwiley/rasterx"
 	"github.com/tdewolff/minify/v2"
 	"github.com/tdewolff/minify/v2/svg"
+	"golang.org/x/image/bmp"
+	"golang.org/x/image/tiff"
 	xwebp "golang.org/x/image/webp"
 )
 
@@ -58,10 +62,45 @@ func decodeImageConfig(r io.ReadSeeker, fmtKind ImageFormat) (image.Config, erro
 		return webp.DecodeConfig(r)
 	case FormatAVIF:
 		return avif.DecodeConfig(r)
+	case FormatICO:
+		return decodeICOConfig(r)
 	default:
 		cfg, _, err := image.DecodeConfig(r)
 		return cfg, err
 	}
+}
+
+func decodeICOConfig(r io.Reader) (image.Config, error) {
+	var hdr [6]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return image.Config{}, err
+	}
+	if hdr[0] != 0 || hdr[1] != 0 || hdr[2] != 1 || hdr[3] != 0 {
+		return image.Config{}, ErrUnsupportedFormat
+	}
+	count := int(binary.LittleEndian.Uint16(hdr[4:6]))
+	if count <= 0 || count > 256 {
+		return image.Config{}, ErrUnsupportedFormat
+	}
+	var bestW, bestH int
+	for i := 0; i < count; i++ {
+		var entry [16]byte
+		if _, err := io.ReadFull(r, entry[:]); err != nil {
+			return image.Config{}, err
+		}
+		w := int(entry[0])
+		if w == 0 {
+			w = 256
+		}
+		h := int(entry[1])
+		if h == 0 {
+			h = 256
+		}
+		if w*h > bestW*bestH {
+			bestW, bestH = w, h
+		}
+	}
+	return image.Config{Width: bestW, Height: bestH}, nil
 }
 
 // detachImage copies decoded pixel buffers into fresh Go-owned slices so
@@ -117,19 +156,25 @@ func detachImage(img image.Image) image.Image {
 }
 
 func isValidSVG(data []byte) bool {
-	limit := min(len(data), 4096)
+	limit := min(len(data), 64*1024)
 	return bytes.Contains(bytes.ToLower(data[:limit]), []byte("<svg"))
 }
 
-// DecodeImage decodes JPG, PNG, WebP, AVIF, or rasterizes SVG into an image.Image.
-// For SVGs, targetW/targetH specify the rasterization size (falling back to SVG intrinsic size or 512px).
+// DecodeImage decodes JPG, PNG, WebP, AVIF, GIF, BMP, TIFF, ICO, or rasterizes SVG into an image.Image.
+// For SVGs, targetW/targetH specify the rasterization bounds (falling back to SVG intrinsic size or 512px).
 func DecodeImage(path string, targetW, targetH int) (image.Image, ImageFormat, error) {
-	fmtKind := DetectFormatFromExt(path)
+	fmtKind := DetectFormatFromFile(path)
 	if fmtKind == "" {
 		return nil, "", ErrUnsupportedFormat
 	}
 
-	info, err := os.Stat(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, "", err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
 	if err != nil {
 		return nil, "", err
 	}
@@ -141,9 +186,12 @@ func DecodeImage(path string, targetW, targetH int) (image.Image, ImageFormat, e
 		if info.Size() > MaxSVGFileBytes {
 			return nil, "", ErrImageTooLarge
 		}
-		data, err := os.ReadFile(path)
+		data, err := io.ReadAll(io.LimitReader(f, MaxSVGFileBytes+1))
 		if err != nil {
 			return nil, "", err
+		}
+		if int64(len(data)) > MaxSVGFileBytes {
+			return nil, "", ErrImageTooLarge
 		}
 		if !isValidSVG(data) {
 			return nil, "", fmt.Errorf("%w: invalid SVG markup", ErrUnsupportedFormat)
@@ -152,11 +200,9 @@ func DecodeImage(path string, targetW, targetH int) (image.Image, ImageFormat, e
 		return img, FormatSVG, err
 	}
 
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, "", err
+	if info.Size() > MaxRawFileBytes {
+		return nil, "", ErrImageTooLarge
 	}
-	defer f.Close()
 
 	cfg, err := decodeImageConfig(f, fmtKind)
 	if err != nil {
@@ -169,29 +215,77 @@ func DecodeImage(path string, targetW, targetH int) (image.Image, ImageFormat, e
 		return nil, "", err
 	}
 
+	limited := io.LimitReader(f, MaxRawFileBytes+1)
 	switch fmtKind {
 	case FormatWebP:
-		if img, err := xwebp.Decode(f); err == nil {
+		if img, err := xwebp.Decode(limited); err == nil {
 			return img, FormatWebP, nil
 		}
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			return nil, "", err
 		}
-		img, err := webp.Decode(f)
+		img, err := webp.Decode(io.LimitReader(f, MaxRawFileBytes+1))
 		if err != nil {
 			return nil, "", err
 		}
 		return detachImage(img), FormatWebP, nil
 	case FormatAVIF:
-		img, err := avif.Decode(f)
+		img, err := avif.Decode(limited, avif.Options{AutoRotate: true})
 		if err != nil {
 			return nil, "", err
 		}
 		return detachImage(img), FormatAVIF, nil
+	case FormatICO:
+		img, err := decodeICOImage(limited)
+		if err != nil {
+			return nil, "", err
+		}
+		return img, FormatICO, nil
 	default:
-		img, _, err := image.Decode(f)
+		img, _, err := image.Decode(limited)
 		return img, fmtKind, err
 	}
+}
+
+func decodeICOImage(r io.Reader) (image.Image, error) {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) < 6 || data[0] != 0 || data[1] != 0 || data[2] != 1 || data[3] != 0 {
+		return nil, ErrUnsupportedFormat
+	}
+	count := int(binary.LittleEndian.Uint16(data[4:6]))
+	if count <= 0 || count > 256 || len(data) < 6+count*16 {
+		return nil, ErrUnsupportedFormat
+	}
+	var bestOff, bestSize, bestArea int
+	for i := 0; i < count; i++ {
+		e := data[6+i*16 : 6+(i+1)*16]
+		w := int(e[0])
+		if w == 0 {
+			w = 256
+		}
+		h := int(e[1])
+		if h == 0 {
+			h = 256
+		}
+		sz := int(binary.LittleEndian.Uint32(e[8:12]))
+		off := int(binary.LittleEndian.Uint32(e[12:16]))
+		if off >= 6+count*16 && sz > 0 && off+sz <= len(data) && w*h > bestArea {
+			bestArea = w * h
+			bestOff = off
+			bestSize = sz
+		}
+	}
+	if bestSize == 0 {
+		return nil, ErrUnsupportedFormat
+	}
+	frame := data[bestOff : bestOff+bestSize]
+	if len(frame) >= 8 && bytes.Equal(frame[:8], pngMagic) {
+		return png.Decode(bytes.NewReader(frame))
+	}
+	return bmp.Decode(bytes.NewReader(frame))
 }
 
 func rasterizeSVG(data []byte, targetW, targetH int) (image.Image, error) {
@@ -199,16 +293,18 @@ func rasterizeSVG(data []byte, targetW, targetH int) (image.Image, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse SVG: %w", err)
 	}
-	w, h := targetW, targetH
-	if w <= 0 || h <= 0 {
-		iw, ih := parseSVGDimensions(data)
-		if w <= 0 && h <= 0 {
-			w, h = iw, ih
-		} else if w > 0 {
-			h = max(1, int(math.Round(float64(w)*float64(ih)/float64(max(1, iw)))))
-		} else {
-			w = max(1, int(math.Round(float64(h)*float64(iw)/float64(max(1, ih)))))
-		}
+	iw, ih := parseSVGDimensions(data)
+	w, h := iw, ih
+	if targetW > 0 && targetH > 0 {
+		scale := min(float64(targetW)/float64(max(1, iw)), float64(targetH)/float64(max(1, ih)))
+		w = max(1, int(math.Round(float64(iw)*scale)))
+		h = max(1, int(math.Round(float64(ih)*scale)))
+	} else if targetW > 0 {
+		w = targetW
+		h = max(1, int(math.Round(float64(targetW)*float64(ih)/float64(max(1, iw)))))
+	} else if targetH > 0 {
+		h = targetH
+		w = max(1, int(math.Round(float64(targetH)*float64(iw)/float64(max(1, ih)))))
 	}
 	w = min(max(w, 1), 8192)
 	h = min(max(h, 1), 8192)
@@ -256,7 +352,7 @@ func EncodeImageWithOptions(w io.Writer, img image.Image, format ImageFormat, op
 	switch format {
 	case FormatJPG:
 		target := img
-		if !isOpaqueImage(img) {
+		if !opts.SkipOpaqueCheck && !isOpaqueImage(img) {
 			target = FlattenOpaque(img, color.RGBA{R: 255, G: 255, B: 255, A: 255})
 		}
 		return jpeg.Encode(w, target, &jpeg.Options{Quality: quality})
@@ -272,9 +368,10 @@ func EncodeImageWithOptions(w io.Writer, img image.Image, format ImageFormat, op
 		if opts.FastPreview {
 			method = 1
 		}
+		lossless := opts.Lossless || (!opts.ForTargetSearch && quality >= 100)
 		return webp.Encode(w, img, webp.Options{
 			Quality:  quality,
-			Lossless: quality >= 100,
+			Lossless: lossless,
 			Method:   method,
 		})
 	case FormatAVIF:
@@ -282,15 +379,90 @@ func EncodeImageWithOptions(w io.Writer, img image.Image, format ImageFormat, op
 		if opts.FastPreview {
 			speed = 8
 		}
+		lossless := opts.Lossless || (!opts.ForTargetSearch && quality >= 100)
+		subsampling := image.YCbCrSubsampleRatio420
+		if lossless {
+			subsampling = image.YCbCrSubsampleRatio444
+		}
 		return avif.Encode(w, img, avif.Options{
-			Quality:      quality,
-			QualityAlpha: quality,
-			Speed:        speed,
-			Lossless:     quality >= 100,
+			Quality:           quality,
+			QualityAlpha:      quality,
+			Speed:             speed,
+			Lossless:          lossless,
+			ChromaSubsampling: subsampling,
 		})
+	case FormatGIF:
+		return gif.Encode(w, img, nil)
+	case FormatBMP:
+		return bmp.Encode(w, img)
+	case FormatTIFF:
+		return tiff.Encode(w, img, nil)
+	case FormatICO:
+		return encodeICO(w, img)
 	default:
 		return ErrUnsupportedFormat
 	}
+}
+
+func encodeICO(w io.Writer, img image.Image) error {
+	b := img.Bounds()
+	maxEdge := max(b.Dx(), b.Dy())
+	candidates := []int{16, 32, 48, 64, 128, 256}
+	var sizes []int
+	for _, s := range candidates {
+		if s <= maxEdge || len(sizes) == 0 {
+			sizes = append(sizes, s)
+		}
+	}
+	if len(sizes) > 1 && maxEdge < 256 && maxEdge > sizes[len(sizes)-1] {
+		sizes = append(sizes, maxEdge)
+	}
+	frames := make([][]byte, len(sizes))
+	var buf bytes.Buffer
+	for i, sz := range sizes {
+		buf.Reset()
+		resized := imaging.Fit(img, sz, sz, imaging.Lanczos)
+		// Pad onto centered sz x sz square so icon directory dimensions match.
+		sq := image.NewNRGBA(image.Rect(0, 0, sz, sz))
+		rb := resized.Bounds()
+		ox := (sz - rb.Dx()) / 2
+		oy := (sz - rb.Dy()) / 2
+		sq = imaging.Paste(sq, resized, image.Pt(ox, oy))
+		if err := (&png.Encoder{CompressionLevel: png.BestCompression}).Encode(&buf, sq); err != nil {
+			return err
+		}
+		frames[i] = append([]byte(nil), buf.Bytes()...)
+	}
+	var hdr [6]byte
+	hdr[2] = 1
+	binary.LittleEndian.PutUint16(hdr[4:6], uint16(len(sizes)))
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	offset := uint32(6 + len(sizes)*16)
+	for i, sz := range sizes {
+		var entry [16]byte
+		dim := byte(sz)
+		if sz >= 256 {
+			dim = 0
+		}
+		entry[0] = dim
+		entry[1] = dim
+		entry[4] = 1
+		entry[6] = 32
+		binary.LittleEndian.PutUint32(entry[8:12], uint32(len(frames[i])))
+		binary.LittleEndian.PutUint32(entry[12:16], offset)
+		if _, err := w.Write(entry[:]); err != nil {
+			return err
+		}
+		offset += uint32(len(frames[i]))
+	}
+	for _, fr := range frames {
+		if _, err := w.Write(fr); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func clampResizeTarget(w, h int) (int, int) {
@@ -405,15 +577,15 @@ func ApplyRotateCropResize(img image.Image, crop CropRect, rotateDeg int, flipH 
 		c := crop.Clamp()
 		b := out.Bounds()
 		w, h := b.Dx(), b.Dy()
-		x0 := int(math.Round(c.X * float64(w)))
-		y0 := int(math.Round(c.Y * float64(h)))
+		x0 := min(max(0, int(math.Round(c.X*float64(w)))), max(0, w-1))
+		y0 := min(max(0, int(math.Round(c.Y*float64(h)))), max(0, h-1))
 		cw := max(1, int(math.Round(c.W*float64(w))))
 		ch := max(1, int(math.Round(c.H*float64(h))))
 		if x0+cw > w {
-			cw = w - x0
+			cw = max(1, w-x0)
 		}
 		if y0+ch > h {
-			ch = h - y0
+			ch = max(1, h-y0)
 		}
 		if cw > 0 && ch > 0 {
 			rect := image.Rect(b.Min.X+x0, b.Min.Y+y0, b.Min.X+x0+cw, b.Min.Y+y0+ch)
@@ -427,7 +599,12 @@ func ApplyRotateCropResize(img image.Image, crop CropRect, rotateDeg int, flipH 
 	case ResizeFit:
 		tw, th := clampResizeTarget(resize.Width, resize.Height)
 		if tw > 0 && th > 0 {
-			out = imaging.Fit(out, tw, th, imaging.Lanczos)
+			if curW > tw || curH > th {
+				scale := min(float64(tw)/float64(curW), float64(th)/float64(curH))
+				nw := max(1, int(math.Round(float64(curW)*scale)))
+				nh := max(1, int(math.Round(float64(curH)*scale)))
+				out = imaging.Resize(out, nw, nh, imaging.Lanczos)
+			}
 		} else if tw > 0 && curW > tw {
 			out = imaging.Resize(out, tw, 0, imaging.Lanczos)
 		} else if th > 0 && curH > th {

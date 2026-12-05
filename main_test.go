@@ -603,3 +603,36 @@ func findNode(n pluginapi.UINode, id string) *pluginapi.UINode {
 	}
 	return nil
 }
+
+func TestRunnerUnknownActionAndResizePercent(t *testing.T) {
+	dir := t.TempDir()
+	inPath := writeSamplePNG(t, dir, "pct.png")
+	outDir := filepath.Join(dir, "out")
+
+	srv := &imageServer{dataDir: dir}
+	if _, err := srv.Run(context.Background(), pluginapi.RunParams{
+		JobID:  "job-unknown",
+		Tool:   "image_studio",
+		Action: "unknown_action_xyz",
+	}, func(pluginapi.Progress) error { return nil }); err == nil {
+		t.Fatal("expected error for unknown action")
+	}
+
+	res, err := srv.Run(context.Background(), pluginapi.RunParams{
+		JobID:  "job-pct",
+		Tool:   "image_studio",
+		Action: "resize_crop",
+		Inputs: map[string][]string{
+			"files":      {inPath},
+			"mode":       {"percent"},
+			"percent":    {"50"},
+			"output_dir": {outDir},
+		},
+	}, func(pluginapi.Progress) error { return nil })
+	if err != nil {
+		t.Fatalf("resize percent action: %v", err)
+	}
+	if len(res.Outputs) != 1 {
+		t.Fatalf("expected 1 resize output, got %+v", res)
+	}
+}

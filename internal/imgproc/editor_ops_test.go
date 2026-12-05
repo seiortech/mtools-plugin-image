@@ -218,3 +218,61 @@ func TestCompositeBackgroundWithSpecAndBatchEdit(t *testing.T) {
 		t.Fatalf("expected JPG with EraseAlpha to promote to .png, got %s", summary.Results[0].OutputPath)
 	}
 }
+
+func TestEditorCalloutVisibilityTextSyncAndCJKWrap(t *testing.T) {
+	var st EditStack
+	st.Push(EditOp{
+		ID:    "c1",
+		Kind:  EditOpCallout,
+		Label: "Callout #1",
+		Callout: &CalloutOp{
+			Number:     1,
+			X:          0.5,
+			Y:          0.5,
+			RadiusFrac: 0.08,
+			ColorHex:   "#D93829",
+		},
+	})
+	st.Push(EditOp{
+		ID:    "t1",
+		Kind:  EditOpText,
+		Label: "Text: old",
+		Text: &TextOp{
+			Text:         "old",
+			Rect:         RectNorm{X: 0.1, Y: 0.1, W: 0.8, H: 0.3},
+			ColorHex:     "#FFFFFF",
+			FontSizeFrac: 0.08,
+		},
+	})
+	st.UpdateText("t1", func(tx *TextOp) { tx.Text = "new label" })
+	if st.Ops[1].Label != "Text: new label" {
+		t.Fatalf("expected synced Label 'Text: new label', got %q", st.Ops[1].Label)
+	}
+	if !st.ToggleVisibility("c1") || !st.Ops[0].Hidden {
+		t.Fatal("expected ToggleVisibility to mark c1 Hidden")
+	}
+
+	src := makeEditorTestImage(64, 64)
+	out, err := ApplyEditStack(context.Background(), src, st, InpaintAISpec{})
+	if err != nil {
+		t.Fatalf("ApplyEditStack: %v", err)
+	}
+	if out.Bounds().Dx() != 64 {
+		t.Fatalf("unexpected output bounds %v", out.Bounds())
+	}
+
+	// Verify CJK text wrapping does not panic or drop characters
+	st.Push(EditOp{
+		ID:   "t2",
+		Kind: EditOpText,
+		Text: &TextOp{
+			Text:         "你好世界测试换行",
+			Rect:         RectNorm{X: 0.1, Y: 0.5, W: 0.3, H: 0.3},
+			ColorHex:     "#FFFFFF",
+			FontSizeFrac: 0.15,
+		},
+	})
+	if out2, err := ApplyEditStack(context.Background(), src, st, InpaintAISpec{}); err != nil || out2.Bounds().Dx() != 64 {
+		t.Fatalf("ApplyEditStack CJK text failed: err=%v", err)
+	}
+}

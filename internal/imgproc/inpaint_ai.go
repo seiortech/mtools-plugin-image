@@ -10,6 +10,7 @@ import (
 
 	"github.com/amikos-tech/pure-onnx/ort"
 	"github.com/disintegration/imaging"
+	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
 var (
@@ -56,7 +57,8 @@ func (c *inpaintCachedSession) destroy() {
 	}
 }
 
-func closeInpaintSession() {
+// closeInpaintSessionLocked must be called with ortMu.Lock() held.
+func closeInpaintSessionLocked() {
 	inpaintMu.Lock()
 	defer inpaintMu.Unlock()
 	if inpaintCache != nil {
@@ -235,7 +237,8 @@ func InpaintAI(ctx context.Context, src image.Image, mask []uint8, spec InpaintA
 		return nil, err
 	}
 
-	// Compute context-cropped square region centered on mask bbox.
+	// Compute context-cropped region centered on mask bbox, reflection-padded to square
+	// so non-square edge crops never distort aspect ratio at 512x512.
 	bw := maxX - minX + 1
 	bh := maxY - minY + 1
 	side := int(math.Round(max(float64(max(bw, bh))*2.2, float64(ioSpec.InputW))))
@@ -247,18 +250,30 @@ func InpaintAI(ctx context.Context, src image.Image, mask []uint8, spec InpaintA
 	cropW := min(side, w-cropX0)
 	cropH := min(side, h-cropY0)
 
+	sqSide := max(cropW, cropH)
 	cropImg := imaging.Crop(dst, image.Rect(cropX0, cropY0, cropX0+cropW, cropY0+cropH))
-	resizedImg := imaging.Resize(cropImg, ioSpec.InputW, ioSpec.InputH, imaging.Linear)
-	resizedMask := resizeMaskNearest(mask, w, h, cropX0, cropY0, cropW, cropH, ioSpec.InputW, ioSpec.InputH)
+	sqImg := reflectPadToSquare(cropImg, sqSide)
+	resizedImg := imaging.Resize(sqImg, ioSpec.InputW, ioSpec.InputH, imaging.Linear)
+	resizedMask := resizeMaskPool(mask, w, h, cropX0, cropY0, cropW, cropH, sqSide, ioSpec.InputW, ioSpec.InputH)
 
-	inpaintMu.Lock()
-	if err := ensureORTLocked(runtimePath, runtimeSize, runtimeMod); err != nil {
-		inpaintMu.Unlock()
+	if err := ensureORT(ctx, runtimePath, runtimeSize, runtimeMod); err != nil {
 		return nil, fmt.Errorf("init ONNX runtime: %w", err)
 	}
+
+	ortMu.RLock()
+	defer ortMu.RUnlock()
+	if !ortInitReady {
+		return nil, fmt.Errorf("ONNX runtime unavailable after reload")
+	}
+
+	inpaintMu.Lock()
+	defer inpaintMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	cached, err := getOrOpenInpaintSessionLocked(modelPath, modelSize, modelMod, runtimePath, runtimeSize, runtimeMod, ioSpec)
 	if err != nil {
-		inpaintMu.Unlock()
 		return nil, err
 	}
 
@@ -268,57 +283,154 @@ func InpaintAI(ctx context.Context, src image.Image, mask []uint8, spec InpaintA
 			inpaintCache.destroy()
 			inpaintCache = nil
 		}
-		inpaintMu.Unlock()
+		pluginapi.LoggerFromContext(ctx).Error("ONNX inpaint inference failed", "component", "onnx", "error", pluginapi.RedactString(err.Error()))
 		return nil, fmt.Errorf("ONNX inpaint inference: %w", err)
 	}
 	patchOut := decodeInpaintOutput(cached.outData, ioSpec)
-	inpaintMu.Unlock()
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	restoredCrop := imaging.Resize(patchOut, cropW, cropH, imaging.CatmullRom)
-	// Feathered blend only inside the mask so unmasked pixels remain bit-exact.
-	feather := dilateMask(mask, w, h, 2)
+	restoredSq := imaging.Resize(patchOut, sqSide, sqSide, imaging.CatmullRom)
+	// Inward-only feathered blend inside the mask so unmasked pixels stay 100% bit-exact.
+	innerFeather := computeInwardMaskFeather(mask, w, h, cropX0, cropY0, cropW, cropH, 3)
 	for ly := 0; ly < cropH; ly++ {
 		gy := cropY0 + ly
 		mRow := gy * w
 		dstRow := gy * dst.Stride
-		srcRow := ly * restoredCrop.Stride
+		srcRow := ly * restoredSq.Stride
+		fRow := ly * cropW
 		for lx := 0; lx < cropW; lx++ {
 			gx := cropX0 + lx
+			if mask[mRow+gx] <= 127 {
+				continue
+			}
 			do := dstRow + gx*4
 			so := srcRow + lx*4
-			if mask[mRow+gx] > 127 {
-				dst.Pix[do] = restoredCrop.Pix[so]
-				dst.Pix[do+1] = restoredCrop.Pix[so+1]
-				dst.Pix[do+2] = restoredCrop.Pix[so+2]
-			} else if feather[mRow+gx] > 127 {
-				dst.Pix[do] = uint8((uint16(dst.Pix[do]) + uint16(restoredCrop.Pix[so])) / 2)
-				dst.Pix[do+1] = uint8((uint16(dst.Pix[do+1]) + uint16(restoredCrop.Pix[so+1])) / 2)
-				dst.Pix[do+2] = uint8((uint16(dst.Pix[do+2]) + uint16(restoredCrop.Pix[so+2])) / 2)
+			alpha := innerFeather[fRow+lx]
+			if alpha >= 255 {
+				dst.Pix[do] = restoredSq.Pix[so]
+				dst.Pix[do+1] = restoredSq.Pix[so+1]
+				dst.Pix[do+2] = restoredSq.Pix[so+2]
+				dst.Pix[do+3] = 255
+			} else if alpha > 0 {
+				a := uint16(alpha)
+				inv := 255 - a
+				dst.Pix[do] = uint8((uint16(restoredSq.Pix[so])*a + uint16(dst.Pix[do])*inv + 127) / 255)
+				dst.Pix[do+1] = uint8((uint16(restoredSq.Pix[so+1])*a + uint16(dst.Pix[do+1])*inv + 127) / 255)
+				dst.Pix[do+2] = uint8((uint16(restoredSq.Pix[so+2])*a + uint16(dst.Pix[do+2])*inv + 127) / 255)
+				dst.Pix[do+3] = 255
 			}
 		}
 	}
 	return dst, nil
 }
 
-func resizeMaskNearest(mask []uint8, imgW, imgH, cropX0, cropY0, cropW, cropH, dstW, dstH int) []uint8 {
+func reflectPadToSquare(src *image.NRGBA, sqSide int) *image.NRGBA {
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w == sqSide && h == sqSide {
+		return src
+	}
+	sq := image.NewNRGBA(image.Rect(0, 0, sqSide, sqSide))
+	for y := 0; y < sqSide; y++ {
+		sy := y
+		if sy >= h {
+			sy = max(0, 2*h-1-sy)
+			if sy >= h {
+				sy = h - 1
+			}
+		}
+		sRow := (b.Min.Y + sy - src.Rect.Min.Y) * src.Stride
+		dRow := y * sq.Stride
+		for x := 0; x < sqSide; x++ {
+			sx := x
+			if sx >= w {
+				sx = max(0, 2*w-1-sx)
+				if sx >= w {
+					sx = w - 1
+				}
+			}
+			so := sRow + (b.Min.X+sx-src.Rect.Min.X)*4
+			do := dRow + x*4
+			copy(sq.Pix[do:do+4], src.Pix[so:so+4])
+		}
+	}
+	return sq
+}
+
+func computeInwardMaskFeather(mask []uint8, imgW, imgH, x0, y0, cw, ch, radius int) []uint8 {
+	out := make([]uint8, cw*ch)
+	for ly := 0; ly < ch; ly++ {
+		gy := y0 + ly
+		for lx := 0; lx < cw; lx++ {
+			gx := x0 + lx
+			if mask[gy*imgW+gx] <= 127 {
+				continue
+			}
+			minDist := radius + 1
+			for dy := -radius; dy <= radius && minDist > 1; dy++ {
+				ny := gy + dy
+				for dx := -radius; dx <= radius; dx++ {
+					nx := gx + dx
+					if nx < 0 || nx >= imgW || ny < 0 || ny >= imgH || mask[ny*imgW+nx] <= 127 {
+						d := max(absInt(dx), absInt(dy))
+						if d < minDist {
+							minDist = d
+						}
+					}
+				}
+			}
+			if minDist > radius {
+				out[ly*cw+lx] = 255
+			} else {
+				out[ly*cw+lx] = uint8(min(255, max(64, (minDist*255)/(radius+1))))
+			}
+		}
+	}
+	return out
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func resizeMaskPool(mask []uint8, imgW, imgH, cropX0, cropY0, cropW, cropH, sqSide, dstW, dstH int) []uint8 {
 	out := make([]uint8, dstW*dstH)
 	for y := 0; y < dstH; y++ {
-		sy := cropY0 + (y*cropH)/max(1, dstH)
-		if sy >= imgH {
-			sy = imgH - 1
+		sy0 := cropY0 + (y*sqSide)/max(1, dstH)
+		sy1 := cropY0 + max((y+1)*sqSide/max(1, dstH), (y*sqSide)/max(1, dstH)+1)
+		if sy0 >= cropY0+cropH {
+			continue
 		}
-		sRow := sy * imgW
+		if sy1 > min(imgH, cropY0+cropH) {
+			sy1 = min(imgH, cropY0+cropH)
+		}
 		dRow := y * dstW
 		for x := 0; x < dstW; x++ {
-			sx := cropX0 + (x*cropW)/max(1, dstW)
-			if sx >= imgW {
-				sx = imgW - 1
+			sx0 := cropX0 + (x*sqSide)/max(1, dstW)
+			sx1 := cropX0 + max((x+1)*sqSide/max(1, dstW), (x*sqSide)/max(1, dstW)+1)
+			if sx0 >= cropX0+cropW {
+				continue
 			}
-			if mask[sRow+sx] > 127 {
+			if sx1 > min(imgW, cropX0+cropW) {
+				sx1 = min(imgW, cropX0+cropW)
+			}
+			hit := false
+			for sy := sy0; sy < sy1 && !hit; sy++ {
+				sRow := sy * imgW
+				for sx := sx0; sx < sx1; sx++ {
+					if mask[sRow+sx] > 127 {
+						hit = true
+						break
+					}
+				}
+			}
+			if hit {
 				out[dRow+x] = 255
 			}
 		}
@@ -394,10 +506,16 @@ func decodeInpaintOutput(outData []float32, spec onnxInpaintIOSpec) *image.NRGBA
 	if len(outData) < 3*w*h {
 		return dst
 	}
-	minV, maxV := outData[0], outData[0]
+	var minV, maxV float32
+	hasFinite := false
 	for _, v := range outData {
 		f := float64(v)
 		if math.IsNaN(f) || math.IsInf(f, 0) {
+			continue
+		}
+		if !hasFinite {
+			minV, maxV = v, v
+			hasFinite = true
 			continue
 		}
 		if v < minV {
@@ -407,14 +525,22 @@ func decodeInpaintOutput(outData []float32, spec onnxInpaintIOSpec) *image.NRGBA
 			maxV = v
 		}
 	}
+	if !hasFinite {
+		return dst
+	}
 	toByte := func(v float32) uint8 {
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0
+		}
 		var scaled float64
-		if minV < -0.1 {
-			scaled = (float64(v) + 1.0) * 127.5
-		} else if maxV <= 1.5 {
-			scaled = float64(v) * 255.0
+		// Check [0..255] range BEFORE [-1..1] so negative LaMa overshoots (e.g. -0.2..250) don't blow out to white.
+		if maxV > 1.5 {
+			scaled = f
+		} else if minV < -0.1 || spec.Schema == inpaintSchemaPacked4ChNCHW || spec.Schema == inpaintSchemaPacked4ChNHWC {
+			scaled = (f + 1.0) * 127.5
 		} else {
-			scaled = float64(v)
+			scaled = f * 255.0
 		}
 		if scaled <= 0 {
 			return 0

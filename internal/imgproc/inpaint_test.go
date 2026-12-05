@@ -264,3 +264,22 @@ func TestFetchInpaintModel(t *testing.T) {
 		t.Fatalf("expected no leaked temp files in %s, got %d", badDir, len(entries))
 	}
 }
+
+func TestDecodeInpaintOutputHeuristics(t *testing.T) {
+	spec := onnxInpaintIOSpec{OutputW: 2, OutputH: 2}
+	// 1. [0..255] range detected before [-1..1] (CHW: 4 R, 4 G, 4 B)
+	data255 := []float32{200, 200, 200, 200, 100, 100, 100, 100, 50, 50, 50, 50}
+	out255 := decodeInpaintOutput(data255, spec)
+	c := out255.NRGBAAt(0, 0)
+	if c.R < 190 || c.G < 90 || c.B < 40 {
+		t.Fatalf("expected [0..255] pixel near (200,100,50), got %+v", c)
+	}
+
+	// 2. [-1..1] range
+	dataSigned := []float32{-1, -1, -1, -1, 0, 0, 0, 0, 1, 1, 1, 1}
+	outSigned := decodeInpaintOutput(dataSigned, spec)
+	cs := outSigned.NRGBAAt(0, 0)
+	if cs.R != 0 || cs.G < 120 || cs.B != 255 {
+		t.Fatalf("expected [-1..1] mapped to (0,128,255), got %+v", cs)
+	}
+}

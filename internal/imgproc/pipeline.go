@@ -1,6 +1,7 @@
 package imgproc
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -12,7 +13,20 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/seiortech/mtools-sdk/pluginapi"
 )
+
+func caseFoldPath(p string) string {
+	clean := filepath.Clean(p)
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.ToLower(clean)
+	}
+	return clean
+}
 
 // ProcessBatch executes a batch image operation with bounded concurrency and
 // atomic file writes.
@@ -20,24 +34,34 @@ func ProcessBatch(ctx context.Context, spec BatchSpec, progress func(done, total
 	if len(spec.Items) == 0 {
 		return BatchSummary{}, ErrEmptyInput
 	}
+	spec.OutDir = ExpandHomePath(spec.OutDir)
 	if !spec.Overwrite && strings.TrimSpace(spec.OutDir) == "" {
 		return BatchSummary{}, ErrInvalidOutputDir
-	}
-	if spec.OutDir != "" {
-		if err := os.MkdirAll(spec.OutDir, 0o755); err != nil {
-			return BatchSummary{}, fmt.Errorf("%w: %v", ErrInvalidOutputDir, err)
-		}
 	}
 
 	total := len(spec.Items)
 	outPaths := preResolveOutputPaths(spec)
+	if spec.OutDir != "" {
+		needsOutDir := false
+		for i, it := range spec.Items {
+			if !spec.Overwrite || caseFoldPath(outPaths[i]) != caseFoldPath(it.Path) {
+				needsOutDir = true
+				break
+			}
+		}
+		if needsOutDir {
+			if err := os.MkdirAll(spec.OutDir, 0o755); err != nil {
+				return BatchSummary{}, fmt.Errorf("%w: %w", ErrInvalidOutputDir, err)
+			}
+		}
+	}
 	results := make([]BatchItemResult, total)
 
 	workers := runtime.GOMAXPROCS(0)
 	if workers > 4 {
 		workers = 4
 	}
-	if spec.TargetFormat == FormatAVIF || hasLargeBatchItem(spec.Items) {
+	if spec.TargetFormat == FormatAVIF || hasAVIFBatchItem(spec.Items) || hasLargeBatchItem(spec.Items) {
 		if workers > 2 {
 			workers = 2
 		}
@@ -49,8 +73,12 @@ func ProcessBatch(ctx context.Context, spec BatchSpec, progress func(done, total
 		workers = 1
 	}
 
+	logger := pluginapi.LoggerFromContext(ctx)
+	logger.Info("batch started", "component", "pipeline", "mode", spec.Mode, "files", total, "workers", workers, "target_format", string(spec.TargetFormat))
+
 	var nextIdx atomic.Int64
 	var doneCount atomic.Int64
+	var progressMu sync.Mutex
 	var wg sync.WaitGroup
 
 	for w := 0; w < workers; w++ {
@@ -68,27 +96,30 @@ func ProcessBatch(ctx context.Context, spec BatchSpec, progress func(done, total
 				item := spec.Items[idx]
 				res := processSingleItem(ctx, item, spec, outPaths[idx])
 				results[idx] = res
-				done := int(doneCount.Add(1))
+				if res.Err != nil {
+					logger.Warn("batch item failed", "component", "pipeline", "file", filepath.Base(item.Path), "error", pluginapi.RedactString(res.Err.Error()))
+				}
 				if progress != nil {
+					progressMu.Lock()
+					done := int(doneCount.Add(1))
 					progress(done, total, item.Name)
+					progressMu.Unlock()
+				} else {
+					doneCount.Add(1)
 				}
 			}
 		}()
 	}
 	wg.Wait()
 
-	if err := ctx.Err(); err != nil {
-		return BatchSummary{}, err
-	}
-
 	var summary BatchSummary
 	summary.Results = results
 	for _, r := range results {
-		summary.TotalInputBytes += r.InputBytes
 		if r.Err != nil {
 			summary.Failed++
 			continue
 		}
+		summary.TotalInputBytes += r.InputBytes
 		if r.Skipped {
 			summary.Skipped++
 			summary.TotalOutputBytes += r.InputBytes
@@ -97,7 +128,22 @@ func ProcessBatch(ctx context.Context, spec BatchSpec, progress func(done, total
 		summary.Succeeded++
 		summary.TotalOutputBytes += r.OutputBytes
 	}
+
+	if err := ctx.Err(); err != nil {
+		logger.Info("batch canceled", "component", "pipeline", "mode", spec.Mode, "succeeded", summary.Succeeded)
+		return summary, err
+	}
+	logger.Info("batch completed", "component", "pipeline", "mode", spec.Mode, "succeeded", summary.Succeeded, "skipped", summary.Skipped, "failed", summary.Failed)
 	return summary, nil
+}
+
+func hasAVIFBatchItem(items []ImageItem) bool {
+	for _, it := range items {
+		if it.Format == FormatAVIF || DetectFormatFromExt(it.Path) == FormatAVIF {
+			return true
+		}
+	}
+	return false
 }
 
 func hasLargeBatchItem(items []ImageItem) bool {
@@ -128,12 +174,12 @@ func effectiveItemFormat(item ImageItem, spec BatchSpec) (ImageFormat, ImageForm
 		targetFmt = inFmt
 	}
 	if spec.Mode == "remove_bg" && (spec.BGRemove.BgFill == "" || spec.BGRemove.BgFill == "transparent") {
-		if targetFmt == FormatJPG || targetFmt == FormatSVG {
+		if targetFmt == FormatJPG || targetFmt == FormatSVG || targetFmt == FormatBMP {
 			targetFmt = FormatPNG
 		}
 	}
-	if spec.Mode == "edit" && item.Edits.HasTransparencyOps() {
-		if targetFmt == FormatJPG || targetFmt == FormatSVG {
+	if (spec.Mode == "edit" || (spec.ApplyEdits && item.Edits.HasTransparencyOps())) && item.Edits.HasTransparencyOps() {
+		if targetFmt == FormatJPG || targetFmt == FormatSVG || targetFmt == FormatBMP {
 			targetFmt = FormatPNG
 		}
 	}
@@ -146,27 +192,30 @@ func preResolveOutputPaths(spec BatchSpec) []string {
 	for i, item := range spec.Items {
 		_, targetFmt := effectiveItemFormat(item, spec)
 		cand := resolveOutputPath(item.Path, targetFmt, spec)
-		clean := filepath.Clean(cand)
-		if spec.Overwrite && clean == filepath.Clean(item.Path) {
-			outPaths[i] = cand
-			continue
+		key := caseFoldPath(cand)
+		if spec.Overwrite && key == caseFoldPath(item.Path) {
+			if _, exists := used[key]; !exists {
+				used[key] = 1
+				outPaths[i] = cand
+				continue
+			}
 		}
-		if count, exists := used[clean]; exists {
+		if count, exists := used[key]; exists {
 			ext := filepath.Ext(cand)
 			stem := strings.TrimSuffix(cand, ext)
 			for {
 				count++
 				alt := fmt.Sprintf("%s_%d%s", stem, count, ext)
-				altClean := filepath.Clean(alt)
-				if _, taken := used[altClean]; !taken {
-					used[clean] = count
-					used[altClean] = 1
+				altKey := caseFoldPath(alt)
+				if _, taken := used[altKey]; !taken {
+					used[key] = count
+					used[altKey] = 1
 					cand = alt
 					break
 				}
 			}
 		} else {
-			used[clean] = 1
+			used[key] = 1
 		}
 		outPaths[i] = cand
 	}
@@ -204,42 +253,27 @@ func processSingleItem(ctx context.Context, item ImageItem, spec BatchSpec, outP
 
 	switch {
 	case spec.Mode == "strip_exif" && spec.LosslessStrip && supportsLosslessStrip(inFmt) && targetFmt == inFmt && (!spec.AutoOrient || item.Meta.Orientation <= 1):
-		info, serr := os.Stat(item.Path)
-		if serr != nil {
-			res.Err = serr
-			return res
-		}
 		limit := int64(MaxRawFileBytes)
 		if inFmt == FormatSVG {
 			limit = MaxSVGFileBytes
 		}
-		if info.Size() > limit {
-			res.Err = ErrImageTooLarge
-			return res
-		}
-		raw, rerr := os.ReadFile(item.Path)
+		raw, rerr := readRegularFileBounded(item.Path, limit)
 		if rerr != nil {
 			res.Err = rerr
 			return res
 		}
 		outBytes, err = StripMetadataLossless(raw, inFmt, spec.PreserveICC)
 	case inFmt == FormatSVG && targetFmt == FormatSVG:
-		info, serr := os.Stat(item.Path)
-		if serr != nil {
-			res.Err = serr
-			return res
-		}
-		if info.Size() > MaxSVGFileBytes {
-			res.Err = ErrImageTooLarge
-			return res
-		}
-		raw, rerr := os.ReadFile(item.Path)
+		raw, rerr := readRegularFileBounded(item.Path, MaxSVGFileBytes)
 		if rerr != nil {
 			res.Err = rerr
 			return res
 		}
 		outBytes, err = MinifySVG(raw)
 	default:
+		if spec.Mode == "strip_exif" && spec.LosslessStrip && targetFmt == inFmt {
+			pluginapi.LoggerFromContext(ctx).Debug("strip_exif falling back to raster re-encode", "component", "pipeline", "format", string(inFmt), "orientation", item.Meta.Orientation)
+		}
 		if !spec.SkipIfLarger && spec.TargetMaxBytes == 0 {
 			written, serr := streamRasterPipeline(ctx, item, targetFmt, spec, outPath)
 			if serr != nil {
@@ -259,6 +293,7 @@ func processSingleItem(ctx context.Context, item ImageItem, spec BatchSpec, outP
 
 	if spec.SkipIfLarger && targetFmt == inFmt && item.SizeBytes > 0 && int64(len(outBytes)) >= item.SizeBytes {
 		res.Skipped = true
+		res.OutputPath = ""
 		res.OutputBytes = item.SizeBytes
 		return res
 	}
@@ -271,11 +306,41 @@ func processSingleItem(ctx context.Context, item ImageItem, spec BatchSpec, outP
 	return res
 }
 
+func readRegularFileBounded(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: not a regular file", ErrUnsupportedFormat)
+	}
+	if info.Size() > maxBytes {
+		return nil, ErrImageTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, ErrImageTooLarge
+	}
+	return data, nil
+}
+
 func prepareRasterImage(ctx context.Context, item ImageItem, spec BatchSpec) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	img, _, err := DecodeImage(item.Path, spec.Resize.Width, spec.Resize.Height)
+	decW, decH := 0, 0
+	if spec.Resize.Mode == ResizeFit || spec.Resize.Mode == ResizeExact {
+		decW, decH = spec.Resize.Width, spec.Resize.Height
+	}
+	img, _, err := DecodeImage(item.Path, decW, decH)
 	if err != nil {
 		return nil, err
 	}
@@ -301,7 +366,7 @@ func prepareRasterImage(ctx context.Context, item ImageItem, spec BatchSpec) (im
 		}
 	}
 
-	if spec.Mode == "edit" {
+	if spec.Mode == "edit" || (spec.ApplyEdits && len(item.Edits.Ops) > 0) {
 		img, err = ApplyEditStack(ctx, img, item.Edits, spec.EditAI)
 		if err != nil {
 			return nil, err
@@ -344,19 +409,23 @@ func resolveOutputPath(inputPath string, targetFmt ImageFormat, spec BatchSpec) 
 	if ext == "" {
 		ext = filepath.Ext(inputPath)
 	}
-	if spec.Overwrite && strings.EqualFold(filepath.Ext(inputPath), ext) {
+	inExt := filepath.Ext(inputPath)
+	sameExt := strings.EqualFold(inExt, ext) ||
+		(targetFmt == FormatJPG && strings.EqualFold(inExt, ".jpeg")) ||
+		(targetFmt == FormatTIFF && strings.EqualFold(inExt, ".tif"))
+	if spec.Overwrite && sameExt {
 		return inputPath
 	}
 
-	dir := spec.OutDir
+	dir := ExpandHomePath(spec.OutDir)
 	if dir == "" {
 		dir = filepath.Dir(inputPath)
 	}
 	base := filepath.Base(inputPath)
-	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	stem := strings.TrimSuffix(base, inExt)
 	suffix := spec.Suffix
 	candidate := filepath.Join(dir, stem+suffix+ext)
-	if !spec.Overwrite && filepath.Clean(candidate) == filepath.Clean(inputPath) {
+	if !spec.Overwrite && caseFoldPath(candidate) == caseFoldPath(inputPath) {
 		if suffix == "" {
 			suffix = "_out"
 		} else {
@@ -395,12 +464,22 @@ func streamWriteFileAtomic(targetPath string, writeFn func(io.Writer) error) (in
 		}
 	}()
 
-	cw := &countingWriter{w: tmp}
+	mode := os.FileMode(0o644)
+	if info, serr := os.Stat(targetPath); serr == nil {
+		mode = info.Mode().Perm()
+	}
+
+	bw := bufio.NewWriterSize(tmp, 64*1024)
+	cw := &countingWriter{w: bw}
 	if err := writeFn(cw); err != nil {
 		_ = tmp.Close()
 		return 0, err
 	}
-	if err := tmp.Chmod(0o644); err != nil {
+	if err := bw.Flush(); err != nil {
+		_ = tmp.Close()
+		return 0, err
+	}
+	if err := tmp.Chmod(mode); err != nil {
 		_ = tmp.Close()
 		return 0, err
 	}
@@ -432,18 +511,25 @@ func replaceFileAtomic(tmpPath, targetPath string) error {
 	} else if runtime.GOOS != "windows" {
 		return err
 	}
-	// Windows fallback when targetPath already exists.
-	backup := targetPath + ".bak.tmp"
-	_ = os.Remove(backup)
+	// Windows fallback when targetPath already exists: use unique temp backup name.
+	var backup string
 	hasOrig := false
 	if _, statErr := os.Stat(targetPath); statErr == nil {
-		if err := os.Rename(targetPath, backup); err == nil {
-			hasOrig = true
+		bakFile, berr := os.CreateTemp(filepath.Dir(targetPath), ".mtools-bak-*")
+		if berr == nil {
+			backup = bakFile.Name()
+			_ = bakFile.Close()
+			_ = os.Remove(backup)
+			if err := os.Rename(targetPath, backup); err == nil {
+				hasOrig = true
+			}
 		}
 	}
 	if err := os.Rename(tmpPath, targetPath); err != nil {
 		if hasOrig {
-			_ = os.Rename(backup, targetPath)
+			if rerr := os.Rename(backup, targetPath); rerr != nil {
+				return fmt.Errorf("%w (backup restore failed: %v)", err, rerr)
+			}
 		}
 		return err
 	}

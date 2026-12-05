@@ -174,3 +174,39 @@ func TestStripEdgeCasesAndOrientationRoundtrip(t *testing.T) {
 		t.Fatalf("orient 8 (0,2) = %+v, want R", got)
 	}
 }
+
+func TestStripLosslessEdgeCases(t *testing.T) {
+	// 1. Truncated JPEG & PNG must be rejected
+	if _, err := stripJPEG([]byte{0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x10}, false); err == nil {
+		t.Fatal("expected error for truncated JPEG")
+	}
+	if _, err := stripPNG([]byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 5}, false); err == nil {
+		t.Fatal("expected error for truncated PNG")
+	}
+
+	// 2. Odd-length final WebP chunk without trailing padding must not panic
+	oddWebP := []byte{
+		'R', 'I', 'F', 'F', 15, 0, 0, 0, 'W', 'E', 'B', 'P',
+		'V', 'P', '8', ' ', 3, 0, 0, 0, 1, 2, 3,
+	}
+	outWebP, err := stripWebP(oddWebP, false)
+	if err != nil {
+		t.Fatalf("stripWebP odd-length chunk: %v", err)
+	}
+	if len(outWebP) < 12 {
+		t.Fatalf("unexpected stripped WebP length %d", len(outWebP))
+	}
+
+	// 3. SVG stripping: removes rdf:RDF, sodipodi:namedview, inkscape:export-filename, title, desc; preserves CDATA
+	svg := []byte(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="10" height="10" inkscape:export-filename="/tmp/secret.png"><title>Secret</title><desc>Notes</desc><rdf:RDF><Work/></rdf:RDF><sodipodi:namedview/><style><![CDATA[.a{fill:red}]]></style><rect width="10" height="10"/></svg>`)
+	cleanSVG := stripSVG(svg)
+	s := string(cleanSVG)
+	for _, forbidden := range []string{"Secret", "Notes", "rdf:RDF", "sodipodi:namedview", "inkscape:export-filename"} {
+		if bytes.Contains(cleanSVG, []byte(forbidden)) {
+			t.Fatalf("stripped SVG still contains %q: %s", forbidden, s)
+		}
+	}
+	if !bytes.Contains(cleanSVG, []byte("<![CDATA[.a{fill:red}]]>")) {
+		t.Fatalf("stripped SVG lost CDATA: %s", s)
+	}
+}

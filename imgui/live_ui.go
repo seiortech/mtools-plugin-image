@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"image"
+	"image/color"
 	"image/png"
 	"math"
 	"os"
@@ -258,14 +259,18 @@ type LiveUI struct {
 	closed         bool
 	wg             sync.WaitGroup
 	lastSession    *pluginapi.UISession
-	lastSettings   map[string]string
-	sharedToolsDir string
-	themeMode      string
-	checkerAsset   string
-	aiModelFound   bool
-	aiRuntimeFound bool
-	aiModelReady   bool
-	historySeq     uint64
+	lastSettings    map[string]string
+	appSettingsFile string
+	sharedToolsDir  string
+	themeMode       string
+	aiModelFound    bool
+	aiRuntimeFound  bool
+	aiModelReady    bool
+	historySeq      uint64
+	outDirDirty     bool
+	qualityDirty    bool
+	autoOrientDirty bool
+	preserveDirty   bool
 
 	activeTab     string // "compress", "resize_crop", "strip_exif", "remove_bg"
 	items         []imgproc.ImageItem
@@ -320,7 +325,14 @@ type LiveUI struct {
 	thumbPending         bool
 	thumbCancel          context.CancelFunc
 	probeCancel          context.CancelFunc
+	probeGen             uint64
 	probing              bool
+
+	// Preview UX & per-item batch outcome tracking (Wave 5)
+	compareMode        string // "split" | "single"
+	peekOriginal       bool
+	applyEditsToExport bool
+	itemOutcomes       map[string]batchOutcome
 
 	// Compress & Convert settings
 	compressMode  string // "convert", "compress_only"
@@ -344,17 +356,23 @@ type LiveUI struct {
 	overwrite     bool
 
 	// Background Remover settings
-	bgMode          imgproc.BGRemoveMode
-	bgTolerance     int
-	bgFeather       int
-	bgFill          string // "transparent", "white", "sage", "solid", "gradient", "image"
-	bgColorHex      string
-	bgGradHex2      string
-	bgGradAngle     int
-	bgImagePath     string
-	bgImageBlur     int
-	customModelPath string
-	customRTPath    string
+	bgMode           imgproc.BGRemoveMode
+	bgTolerance      int
+	bgFeather        int
+	bgFill           string // "transparent", "white", "sage", "solid", "gradient", "image"
+	bgColorHex       string
+	bgGradHex2       string
+	bgGradAngle      int
+	bgImagePath      string
+	bgImageBlur      int
+	bgKeyHex         string
+	bgKeyEyedropper  bool
+	bgColorErr       string
+	bgDecontaminate  bool
+	bgEdgeShift      int
+	showModelManager bool
+	customModelPath  string
+	customRTPath     string
 
 	// Edit & Erase Studio state
 	editTool               string
@@ -402,6 +420,8 @@ type LiveUI struct {
 	editTextBoxHex         string
 	editTextOutline        bool
 	editOpSeq              uint64
+	editCalloutNext        int
+	editPreviewErr         string
 	paletteAsset           string
 
 	// Output & Job state
@@ -466,10 +486,73 @@ func NewLiveUI(dataDir string) (*LiveUI, error) {
 		bgColorHex:     "#FFFFFF",
 		bgGradHex2:     "#4A5D45",
 		bgGradAngle:    45,
+		bgKeyHex:       "#FFFFFF",
+		compareMode:    "split",
+		editCalloutNext: 1,
+		itemOutcomes:   make(map[string]batchOutcome),
 		suffix:         "_out",
 	}
 	u.initEditDefaults()
 	return u, nil
+}
+
+type batchOutcome struct {
+	Status     string // "done", "skipped", "failed"
+	OutputPath string
+	SavedBytes int64
+	ErrText    string
+}
+
+func (u *LiveUI) resetTransientEditStateLocked() {
+	u.pendingMaskStrokes = nil
+	u.editClonePicking = false
+	u.editCloneSrc = nil
+	u.editEyedropper = false
+	u.bgKeyEyedropper = false
+	u.editHoldOriginal = false
+	u.editTextSelectedID = ""
+	u.editPreviewErr = ""
+}
+
+func caseFoldPath(p string) string {
+	clean := filepath.Clean(p)
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.ToLower(clean)
+	}
+	return clean
+}
+
+func mapImgprocError(u *LiveUI, err error) string {
+	if err == nil {
+		return ""
+	}
+	tr := func(key string) string {
+		if u != nil {
+			return u.t(key)
+		}
+		return key
+	}
+	switch {
+	case errors.Is(err, imgproc.ErrMissingAIModel):
+		return tr("bg.ai_missing_title")
+	case errors.Is(err, imgproc.ErrMissingInpaintModel):
+		return tr("inpaint.ai_missing_title")
+	case errors.Is(err, imgproc.ErrInvalidAIModel):
+		return tr("inpaint.err_invalid_model")
+	case errors.Is(err, imgproc.ErrImageTooLarge):
+		return tr("err.image_too_large")
+	case errors.Is(err, imgproc.ErrUnsupportedFormat):
+		return tr("err.unsupported_format")
+	case errors.Is(err, imgproc.ErrInvalidOutputDir):
+		return tr("err.invalid_output_dir")
+	case errors.Is(err, imgproc.ErrTargetUnreachable):
+		return tr("err.target_unreachable")
+	default:
+		return pluginapi.RedactString(err.Error())
+	}
 }
 
 // Close cancels all active workers/jobs, removes managed temporary assets, and releases ONNX sessions.
@@ -534,11 +617,17 @@ func (u *LiveUI) Close(ctx context.Context) error {
 	select {
 	case <-waitDone:
 	case <-ctx.Done():
+		if u.lastSession != nil {
+			u.lastSession.Logger().Warn("close timed out waiting for workers", "component", "liveui")
+		}
 	}
 
 	removeAssetFiles(assetsDir, toRemove)
 	imgproc.CloseAISession()
-	return nil
+	if u.lastSession != nil {
+		u.lastSession.Logger().Info("live ui closed", "component", "liveui")
+	}
+	return ctx.Err()
 }
 
 func (u *LiveUI) t(key string, args ...any) string {
@@ -589,6 +678,9 @@ func (u *LiveUI) Open(ctx context.Context, params pluginapi.UIOpenParams, sessio
 	}
 	u.themeMode = normalizeThemeMode(params.Theme)
 	u.lastSettings = cloneStringMap(params.Settings)
+	if af := strings.TrimSpace(params.Settings["app_settings_file"]); af != "" {
+		u.appSettingsFile = af
+	}
 	if pd := strings.TrimSpace(params.Settings[pluginapi.SettingPluginDataDir]); pd != "" && pd != u.dataDir {
 		u.dataDir = pd
 		u.history = imgproc.NewHistoryStore(pd)
@@ -604,7 +696,11 @@ func (u *LiveUI) Open(ctx context.Context, params pluginapi.UIOpenParams, sessio
 	u.ensurePaletteAssetLocked(session)
 	u.syncSelectedPreviewFromCacheLocked()
 	u.rev++
-	return u.buildTreeLocked(), nil
+	tree := u.buildTreeLocked()
+	if session != nil {
+		session.Logger().Info("live ui opened", "component", "liveui", "lang", string(u.lang), "theme", u.themeMode)
+	}
+	return tree, nil
 }
 
 // OpenWithFiles is a helper for tests or initial file preloading.
@@ -620,6 +716,9 @@ func (u *LiveUI) OpenWithFiles(ctx context.Context, params pluginapi.UIOpenParam
 	}
 	u.themeMode = normalizeThemeMode(params.Theme)
 	u.lastSettings = cloneStringMap(params.Settings)
+	if af := strings.TrimSpace(params.Settings["app_settings_file"]); af != "" {
+		u.appSettingsFile = af
+	}
 	if pd := strings.TrimSpace(params.Settings[pluginapi.SettingPluginDataDir]); pd != "" && pd != u.dataDir {
 		u.dataDir = pd
 		u.history = imgproc.NewHistoryStore(pd)
@@ -637,22 +736,30 @@ func (u *LiveUI) OpenWithFiles(ctx context.Context, params pluginapi.UIOpenParam
 		u.addPathsLocked(files)
 	}
 	u.syncSelectedPreviewFromCacheLocked()
+	u.rev++
+	tree := u.buildTreeLocked()
 	if len(u.items) > 0 && session != nil {
 		u.scheduleThumbsLocked(session)
 		u.schedulePreviewLocked(0, session)
 	}
-	u.rev++
-	return u.buildTreeLocked(), nil
+	return tree, nil
 }
 
 func (u *LiveUI) initViewportLocked(vp pluginapi.UIViewport) {
 	if vp.Width > 0 {
 		u.viewportW = float64(vp.Width)
-		railW := float64(u.railWidth)
-		if u.railCollapsed {
-			railW = 48
+		if u.viewportW < 720 {
+			u.stageW = max(280, u.viewportW-32)
+		} else {
+			railW := float64(u.railWidth)
+			if u.railCollapsed {
+				railW = 48
+			}
+			u.stageW = max(320, u.viewportW-railW-48)
 		}
-		u.stageW = max(360, u.viewportW-railW-48)
+		if u.viewportW < 1050 && u.compareMode == "split" {
+			u.compareMode = "single"
+		}
 	}
 	if vp.Height > 0 {
 		u.viewportH = float64(vp.Height)
@@ -664,8 +771,8 @@ func (u *LiveUI) applySettingsLocked(settings map[string]string) {
 	if settings == nil {
 		return
 	}
-	if v := strings.TrimSpace(settings["output_dir"]); v != "" {
-		u.outDir = v
+	if v := strings.TrimSpace(settings["output_dir"]); v != "" && !u.outDirDirty {
+		u.outDir = imgproc.ExpandHomePath(v)
 	}
 	if v, ok := settings["ai_model_path"]; ok {
 		u.customModelPath = strings.TrimSpace(v)
@@ -676,38 +783,65 @@ func (u *LiveUI) applySettingsLocked(settings map[string]string) {
 	if v, ok := settings["inpaint_model_path"]; ok {
 		u.customInpaintModelPath = strings.TrimSpace(v)
 	}
-	if v := strings.TrimSpace(settings["default_quality"]); v != "" {
+	if v := strings.TrimSpace(settings["default_quality"]); v != "" && !u.qualityDirty {
 		if q, err := strconv.Atoi(v); err == nil && q >= 10 && q <= 100 {
 			u.quality = q
 		}
 	}
-	if v := strings.TrimSpace(settings["auto_orient"]); v != "" {
-		u.autoOrient = v == "true" || v == "1"
+	if v := strings.TrimSpace(settings["auto_orient"]); v != "" && !u.autoOrientDirty {
+		next := v == "true" || v == "1"
+		if next != u.autoOrient {
+			u.autoOrient = next
+			u.previewLRU.Clear()
+		}
 	}
-	if v := strings.TrimSpace(settings["preserve_icc"]); v != "" {
+	if v := strings.TrimSpace(settings["preserve_icc"]); v != "" && !u.preserveDirty {
 		u.preserveICC = v == "true" || v == "1"
 	}
 }
 
-func (u *LiveUI) reloadSettingsFromDiskLocked(session *pluginapi.UISession) {
-	merged := cloneStringMap(u.lastSettings)
-	if merged == nil {
-		merged = make(map[string]string, 8)
+func parseJSONSettingsInto(raw []byte, dst map[string]string) bool {
+	var parsed map[string]any
+	if json.Unmarshal(raw, &parsed) != nil {
+		return false
 	}
+	for k, v := range parsed {
+		switch tv := v.(type) {
+		case string:
+			dst[k] = tv
+		case bool:
+			dst[k] = strconv.FormatBool(tv)
+		case float64:
+			dst[k] = strconv.FormatFloat(tv, 'f', -1, 64)
+		}
+	}
+	return true
+}
+
+func (u *LiveUI) reloadSettingsFromDiskLocked(session *pluginapi.UISession) {
+	merged := make(map[string]string, 12)
+	// Preserve host-injected system keys that are not stored in plugin settings.json.
+	for _, sysKey := range []string{pluginapi.SettingPluginDataDir, "shared_tools_dir", "app_settings_file", pluginapi.SettingLogLevel} {
+		if v, ok := u.lastSettings[sysKey]; ok && v != "" {
+			merged[sysKey] = v
+		}
+	}
+	// Read global app_settings_file first (log_level, shared_tools_dir).
+	if u.appSettingsFile != "" {
+		if raw, err := os.ReadFile(u.appSettingsFile); err == nil {
+			parseJSONSettingsInto(raw, merged)
+		}
+	}
+	// Read plugin settings.json on top.
 	if u.dataDir != "" {
 		if raw, err := os.ReadFile(filepath.Join(u.dataDir, "settings.json")); err == nil {
-			var parsed map[string]any
-			if json.Unmarshal(raw, &parsed) == nil {
-				for k, v := range parsed {
-					switch tv := v.(type) {
-					case string:
-						merged[k] = tv
-					case bool:
-						merged[k] = strconv.FormatBool(tv)
-					}
-				}
-			}
+			parseJSONSettingsInto(raw, merged)
+		} else if !os.IsNotExist(err) && session != nil {
+			session.Logger().Warn("failed reading plugin settings", "component", "liveui", "error", pluginapi.RedactString(err.Error()))
 		}
+	}
+	if sd := strings.TrimSpace(merged["shared_tools_dir"]); sd != "" {
+		u.sharedToolsDir = imgproc.ExpandHomePath(sd)
 	}
 	u.lastSettings = merged
 	u.applySettingsLocked(merged)
@@ -715,6 +849,9 @@ func (u *LiveUI) reloadSettingsFromDiskLocked(session *pluginapi.UISession) {
 	u.refreshInpaintAIStatusLocked()
 	if session != nil && merged[pluginapi.SettingLogLevel] != "" {
 		session.SetLogLevel(merged[pluginapi.SettingLogLevel])
+	}
+	if session != nil {
+		session.Logger().Debug("settings reloaded", "component", "liveui")
 	}
 }
 
@@ -746,16 +883,23 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 				u.viewportW = float64(w)
 				u.viewportH = float64(h)
 				if !u.viewportFromScroll {
-					railW := float64(u.railWidth)
-					if u.railCollapsed {
-						railW = 48
+					if u.viewportW < 720 {
+						u.stageW = max(280, u.viewportW-32)
+					} else {
+						railW := float64(u.railWidth)
+						if u.railCollapsed {
+							railW = 48
+						}
+						u.stageW = max(320, u.viewportW-railW-48)
 					}
-					u.stageW = max(360, u.viewportW-railW-48)
 					u.stageH = max(320, u.viewportH-120)
 				}
 				if !u.fsViewportFromScroll {
-					u.fsStageW = max(880, u.viewportW+180)
-					u.fsStageH = max(520, u.viewportH-80)
+					u.fsStageW = max(480, u.viewportW-32)
+					u.fsStageH = max(400, u.viewportH-80)
+				}
+				if u.viewportW < 1050 && u.compareMode == "split" {
+					u.compareMode = "single"
 				}
 				u.recalcPreviewDisplayBoundsLocked()
 			} else {
@@ -785,7 +929,7 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 				} else {
 					shouldRender = false
 				}
-			case "Cmd+Shift+Z", "Ctrl+Y":
+			case "Cmd+Shift+Z", "Ctrl+Shift+Z", "Ctrl+Y":
 				if u.activeTab == "edit" {
 					_, shouldRender, previewDelay = u.handleEditEventLocked(pluginapi.UIEvent{Node: "btn.edit_redo", Kind: pluginapi.UIEventClick}, session)
 				} else {
@@ -799,7 +943,7 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 				}
 			case "]":
 				if u.activeTab == "edit" {
-					u.editBrushSize = min(128, u.editBrushSize+8)
+					u.editBrushSize = min(120, u.editBrushSize+8)
 				} else {
 					shouldRender = false
 				}
@@ -812,25 +956,27 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 			case "c", "C":
 				if u.activeTab == "edit" {
 					u.editCompare = !u.editCompare
-					u.recalcPreviewDisplayBoundsLocked()
+				} else if u.compareMode == "single" {
+					u.compareMode = "split"
 				} else {
-					shouldRender = false
+					u.compareMode = "single"
 				}
-			case "ArrowLeft":
+				u.recalcPreviewDisplayBoundsLocked()
+			case "ArrowLeft", "Alt+ArrowLeft":
 				if u.stepSelectedLocked(-1) {
 					u.scheduleThumbsLocked(session)
 					previewDelay = 15 * time.Millisecond
 				}
-			case "ArrowRight":
+			case "ArrowRight", "Alt+ArrowRight":
 				if u.stepSelectedLocked(1) {
 					u.scheduleThumbsLocked(session)
 					previewDelay = 15 * time.Millisecond
 				}
-			case "=", "+":
+			case "=", "+", "Cmd+=", "Ctrl+=":
 				u.setPreviewZoomLocked(u.previewZoom * 1.2)
-			case "-":
+			case "-", "Cmd+-", "Ctrl+-":
 				u.setPreviewZoomLocked(u.previewZoom / 1.2)
-			case "0":
+			case "0", "Cmd+0", "Ctrl+0":
 				u.setPreviewZoomLocked(1.0)
 			case "f", "F":
 				if len(u.items) > 0 {
@@ -841,9 +987,17 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 					}
 				}
 			case "Escape":
-				if u.fullscreenOpen {
+				switch {
+				case u.fullscreenOpen:
 					u.fullscreenOpen = false
-				} else {
+				case u.editEyedropper || u.bgKeyEyedropper:
+					u.editEyedropper = false
+					u.bgKeyEyedropper = false
+				case u.editClonePicking:
+					u.editClonePicking = false
+				case len(u.pendingMaskStrokes) > 0:
+					u.pendingMaskStrokes = nil
+				default:
 					u.statusMsg = ""
 					u.errorMsg = ""
 				}
@@ -867,7 +1021,19 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 			shouldRender = false
 		}
 	case "preview.before.canvas":
-		if event.Kind == pluginapi.UIEventClick && u.activeTab != "resize_crop" {
+		if u.bgKeyEyedropper && u.activeTab == "remove_bg" && event.Kind == pluginapi.UIEventClick {
+			pts := parseCanvasPoints(event.Value, max(u.beforeW, 1), max(u.beforeH, 1))
+			if len(pts) > 0 {
+				if hex, ok2 := u.sampleOriginalColorAtLocked(pts[0].X, pts[0].Y); ok2 {
+					u.bgKeyHex = hex
+					u.bgColorErr = ""
+					u.bgKeyEyedropper = false
+					previewDelay = 15 * time.Millisecond
+					break
+				}
+			}
+			u.bgKeyEyedropper = false
+		} else if event.Kind == pluginapi.UIEventClick && u.activeTab != "resize_crop" {
 			u.openFullscreenLocked("before")
 		} else {
 			shouldRender = false
@@ -1064,8 +1230,11 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 		u.afterPreview = ""
 		u.afterSummary = ""
 		u.statusMsg = ""
+		u.lastOutPath = ""
 		u.afterImgW = 0
 		u.afterImgH = 0
+		clear(u.itemOutcomes)
+		u.resetTransientEditStateLocked()
 		u.cancelPreviewLocked()
 		u.previewLRU.Clear()
 		toRemoveAssets = append(toRemoveAssets, u.beforeAssets.DrainAll()...)
@@ -1076,12 +1245,65 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 		}
 
 	case "btn.remove_item":
+		if u.running {
+			shouldRender = false
+			break
+		}
 		var rm bool
 		rm, toRemoveAssets = u.removeItemAtLocked(u.selectedIdx)
 		if rm {
 			u.scheduleThumbsLocked(session)
 			previewDelay = 15 * time.Millisecond
 		}
+
+	case "btn.add_folder":
+		if u.running {
+			shouldRender = false
+			break
+		}
+		dir := strings.TrimSpace(event.Value)
+		if dir != "" {
+			entries, rerr := os.ReadDir(dir)
+			if rerr == nil {
+				var paths []string
+				for _, e := range entries {
+					if !e.IsDir() && imgproc.IsSupportedExt(e.Name()) {
+						paths = append(paths, filepath.Join(dir, e.Name()))
+					}
+				}
+				if len(paths) > 0 {
+					if len(paths) <= 8 {
+						addedFirst := len(u.items) == 0
+						u.addPathsLocked(paths)
+						u.syncSelectedPreviewFromCacheLocked()
+						if len(u.items) > 0 {
+							u.scheduleThumbsLocked(session)
+							if addedFirst {
+								previewDelay = 0
+							} else {
+								previewDelay = 15 * time.Millisecond
+							}
+						}
+					} else {
+						u.startProbeWorkerLocked(paths, session)
+					}
+				}
+			}
+		}
+
+	case "btn.compare_toggle":
+		if u.compareMode == "single" {
+			u.compareMode = "split"
+		} else {
+			u.compareMode = "single"
+		}
+		u.recalcPreviewDisplayBoundsLocked()
+
+	case "btn.peek_original":
+		u.peekOriginal = !u.peekOriginal
+
+	case "chk.apply_edits":
+		u.applyEditsToExport = !u.applyEditsToExport
 
 	case "queue.list":
 		changed := false
@@ -1103,6 +1325,7 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 		}
 		if changed {
 			u.queuePage = u.selectedIdx / queuePageSize
+			u.resetTransientEditStateLocked()
 			u.syncSelectedPreviewFromCacheLocked()
 			u.scheduleThumbsLocked(session)
 			previewDelay = 15 * time.Millisecond
@@ -1185,6 +1408,7 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 			q := clampInt(int(math.Round(v)), 10, 100)
 			if q != u.quality {
 				u.quality = q
+				u.qualityDirty = true
 				u.syncSelectedPreviewFromCacheLocked()
 				previewDelay = 120 * time.Millisecond
 				if u.selectedIdx >= 0 && u.selectedIdx < len(u.items) {
@@ -1238,13 +1462,47 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 		u.compressMode = "convert"
 		u.targetFormat = imgproc.FormatWebP
 		u.quality = 80
+		u.qualityDirty = true
 		u.skipIfLarger = true
+		u.syncSelectedPreviewFromCacheLocked()
+		previewDelay = 15 * time.Millisecond
+	case "preset.social_jpg":
+		u.activeTab = "resize_crop"
+		u.resizeMode = imgproc.ResizeFit
+		u.resizeW = "1080"
+		u.resizeH = "1080"
+		u.syncSelectedPreviewFromCacheLocked()
+		previewDelay = 15 * time.Millisecond
+	case "preset.avatar_512":
+		u.activeTab = "resize_crop"
+		u.resizeMode = imgproc.ResizeFit
+		u.resizeW = "512"
+		u.resizeH = "512"
+		u.cropAspect = "1:1"
+		u.applyAspectToSelectedLocked(1, 1)
+		u.syncSelectedPreviewFromCacheLocked()
+		previewDelay = 15 * time.Millisecond
+	case "preset.avif_small":
+		u.activeTab = "compress"
+		u.compressMode = "convert"
+		u.targetFormat = imgproc.FormatAVIF
+		u.quality = 62
+		u.qualityDirty = true
+		u.skipIfLarger = true
+		u.syncSelectedPreviewFromCacheLocked()
+		previewDelay = 15 * time.Millisecond
+	case "preset.archival_png":
+		u.activeTab = "compress"
+		u.compressMode = "convert"
+		u.targetFormat = imgproc.FormatPNG
+		u.skipIfLarger = false
 		u.syncSelectedPreviewFromCacheLocked()
 		previewDelay = 15 * time.Millisecond
 	case "preset.privacy":
 		u.activeTab = "strip_exif"
 		u.losslessStrip = true
 		u.preserveICC = true
+		u.preserveDirty = true
 		u.syncSelectedPreviewFromCacheLocked()
 		previewDelay = 15 * time.Millisecond
 
@@ -1356,10 +1614,18 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 		}
 	case "btn.apply_aspect_all":
 		if u.selectedIdx >= 0 && u.selectedIdx < len(u.items) {
-			c := u.items[u.selectedIdx].Crop
-			for i := range u.items {
-				u.items[i].Crop = c
+			hasRatio, ratio := cropAspectRatio(u.cropAspect)
+			if !hasRatio {
+				c := u.items[u.selectedIdx].Crop
+				for i := range u.items {
+					u.items[i].Crop = c
+				}
+			} else {
+				for i := range u.items {
+					u.items[i].Crop = centeredAspectCrop(u.items[i], ratio, u.autoOrient)
+				}
 			}
+			u.statusMsg = u.t("crop.applied_all")
 		}
 
 	case "crop.box":
@@ -1372,12 +1638,15 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 		u.losslessStrip = !u.losslessStrip
 	case "chk.preserve_icc":
 		u.preserveICC = !u.preserveICC
+		u.preserveDirty = true
 	case "chk.auto_orient":
 		u.autoOrient = !u.autoOrient
-		if u.selectedIdx >= 0 && u.selectedIdx < len(u.items) {
-			u.previewLRU.Delete(u.items[u.selectedIdx].Path)
-		}
+		u.autoOrientDirty = true
+		u.previewLRU.Clear()
+		toRemoveAssets = append(toRemoveAssets, u.beforeAssets.DrainAll()...)
+		toRemoveAssets = append(toRemoveAssets, u.thumbAssets.DrainAll()...)
 		u.syncSelectedPreviewFromCacheLocked()
+		u.scheduleThumbsLocked(session)
 		previewDelay = 15 * time.Millisecond
 	case "chk.overwrite":
 		u.overwrite = !u.overwrite
@@ -1438,22 +1707,54 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 		hex := strings.TrimSpace(event.Value)
 		if _, err := imgproc.ParseHexColor(hex); err == nil {
 			u.bgColorHex = strings.ToUpper(hex)
-			u.errorMsg = ""
+			u.bgColorErr = ""
 			u.syncSelectedPreviewFromCacheLocked()
 			previewDelay = 15 * time.Millisecond
 		} else if hex == "" {
 			u.bgColorHex = "#E4EBE2"
+			u.bgColorErr = ""
+		} else {
+			u.bgColorErr = u.t("edit.invalid_hex")
 		}
 	case "bg.grad_hex2":
 		hex := strings.TrimSpace(event.Value)
 		if _, err := imgproc.ParseHexColor(hex); err == nil {
 			u.bgGradHex2 = strings.ToUpper(hex)
-			u.errorMsg = ""
+			u.bgColorErr = ""
 			u.syncSelectedPreviewFromCacheLocked()
 			previewDelay = 15 * time.Millisecond
 		} else if hex == "" {
 			u.bgGradHex2 = "#6B8064"
+			u.bgColorErr = ""
+		} else {
+			u.bgColorErr = u.t("edit.invalid_hex")
 		}
+	case "bg.key_hex":
+		hex := strings.TrimSpace(event.Value)
+		if _, err := imgproc.ParseHexColor(hex); err == nil {
+			u.bgKeyHex = strings.ToUpper(hex)
+			u.bgColorErr = ""
+			previewDelay = 15 * time.Millisecond
+		} else if hex != "" {
+			u.bgColorErr = u.t("edit.invalid_hex")
+		}
+	case "btn.bg_key_eyedropper":
+		u.bgKeyEyedropper = !u.bgKeyEyedropper
+	case "chk.bg_decontaminate":
+		u.bgDecontaminate = !u.bgDecontaminate
+		previewDelay = 15 * time.Millisecond
+	case "slider.bg_edge_shift":
+		if v, err := strconv.ParseFloat(event.Value, 64); err == nil {
+			sVal := clampInt(int(math.Round(v)), -4, 4)
+			if sVal != u.bgEdgeShift {
+				u.bgEdgeShift = sVal
+				previewDelay = 120 * time.Millisecond
+			} else {
+				shouldRender = false
+			}
+		}
+	case "btn.toggle_model_manager":
+		u.showModelManager = !u.showModelManager
 	case "bg.grad_angle":
 		if v, err := strconv.Atoi(strings.TrimSpace(event.Value)); err == nil {
 			u.bgGradAngle = ((v % 360) + 360) % 360
@@ -1501,13 +1802,13 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 		}
 
 	case "btn.ai_download":
-		if !u.downloadingAI {
+		if !u.downloadingAI && !u.downloadingInpaint {
 			dlCtx, dlCancel := context.WithCancel(u.sessionCtx)
 			u.downloadingAI = true
 			u.downloadCancel = dlCancel
 			u.progressDone = 0
 			u.progressTotal = 100
-			u.progressMsg = "Downloading AI model..."
+			u.progressMsg = u.t("bg.ai_downloading")
 			u.mu.Unlock()
 			_ = u.renderSession(session)
 			u.wg.Add(1)
@@ -1515,8 +1816,17 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 			return nil
 		}
 
+	case "btn.cancel_download":
+		if u.downloadCancel != nil {
+			u.downloadCancel()
+		}
+		if u.inpaintDownloadCancel != nil {
+			u.inpaintDownloadCancel()
+		}
+
 	case "input.outdir":
-		u.outDir = strings.TrimSpace(event.Value)
+		u.outDir = imgproc.ExpandHomePath(strings.TrimSpace(event.Value))
+		u.outDirDirty = true
 
 	case "btn.cancel":
 		if u.cancelJob != nil {
@@ -1535,6 +1845,9 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 			u.lastProgressRender = time.Time{}
 			u.statusMsg = ""
 			u.errorMsg = ""
+			if session != nil {
+				session.Logger().Info("batch job started", "component", "liveui", "mode", spec.Mode, "files", len(spec.Items))
+			}
 			u.mu.Unlock()
 			_ = u.renderSession(session)
 			u.wg.Add(1)
@@ -1583,7 +1896,10 @@ func (u *LiveUI) renderSession(session *pluginapi.UISession) error {
 	tree := u.buildTreeLocked()
 	u.mu.Unlock()
 	if session != nil {
-		return session.Render(tree)
+		if err := session.Render(tree); err != nil {
+			session.Logger().Error("live ui render failed", "component", "liveui", "rev", tree.Rev, "error", pluginapi.RedactString(err.Error()))
+			return err
+		}
 	}
 	return nil
 }
@@ -1681,6 +1997,49 @@ func (u *LiveUI) handleFullscreenScrollLocked(val string) bool {
 }
 
 func (u *LiveUI) handleDynamicQueueEventLocked(event pluginapi.UIEvent) (shouldRender bool, previewNeeded bool, rmAssets []string) {
+	if strings.HasPrefix(event.Node, "bg.key_swatch.") {
+		hex := "#" + strings.TrimPrefix(event.Node, "bg.key_swatch.")
+		if _, err := imgproc.ParseHexColor(hex); err == nil {
+			u.bgKeyHex = strings.ToUpper(hex)
+			u.bgColorErr = ""
+			return true, true, nil
+		}
+		return false, false, nil
+	}
+	if strings.HasPrefix(event.Node, "bg.swatch.") {
+		hex := "#" + strings.TrimPrefix(event.Node, "bg.swatch.")
+		if _, err := imgproc.ParseHexColor(hex); err == nil {
+			u.bgColorHex = strings.ToUpper(hex)
+			u.bgColorErr = ""
+			u.syncSelectedPreviewFromCacheLocked()
+			return true, true, nil
+		}
+		return false, false, nil
+	}
+	if strings.HasPrefix(event.Node, "ai.model_del.") {
+		idxStr := strings.TrimPrefix(event.Node, "ai.model_del.")
+		if idx, err := strconv.Atoi(idxStr); err == nil {
+			models := imgproc.ListInstalledAIModels(u.sharedToolsDir, u.dataDir, u.customModelPath, u.customInpaintModelPath, u.customRTPath)
+			if idx >= 0 && idx < len(models) {
+				if derr := imgproc.DeleteAIModelFile(models[idx].Path); derr == nil {
+					if caseFoldPath(models[idx].Path) == caseFoldPath(u.customModelPath) {
+						u.customModelPath = ""
+					}
+					if caseFoldPath(models[idx].Path) == caseFoldPath(u.customInpaintModelPath) {
+						u.customInpaintModelPath = ""
+					}
+					if caseFoldPath(models[idx].Path) == caseFoldPath(u.customRTPath) {
+						u.customRTPath = ""
+					}
+					u.refreshAIStatusLocked()
+					u.refreshInpaintAIStatusLocked()
+					u.statusMsg = u.t("bg.model_deleted", models[idx].Name)
+					return true, true, nil
+				}
+			}
+		}
+		return false, false, nil
+	}
 	if strings.HasPrefix(event.Node, "queue.select.") {
 		if idx, err := strconv.Atoi(strings.TrimPrefix(event.Node, "queue.select.")); err == nil {
 			if idx >= 0 && idx < len(u.items) {
@@ -1689,6 +2048,7 @@ func (u *LiveUI) handleDynamicQueueEventLocked(event pluginapi.UIEvent) (shouldR
 				}
 				u.selectedIdx = idx
 				u.queuePage = idx / queuePageSize
+				u.resetTransientEditStateLocked()
 				u.syncSelectedPreviewFromCacheLocked()
 				return true, true, nil
 			}
@@ -1721,6 +2081,7 @@ func (u *LiveUI) stepSelectedLocked(delta int) bool {
 	if next != u.selectedIdx {
 		u.selectedIdx = next
 		u.queuePage = next / queuePageSize
+		u.resetTransientEditStateLocked()
 		u.syncSelectedPreviewFromCacheLocked()
 		return true
 	}
@@ -1732,6 +2093,7 @@ func (u *LiveUI) removeItemAtLocked(idx int) (bool, []string) {
 		return false, nil
 	}
 	removed := u.items[idx]
+	delete(u.itemOutcomes, removed.Path)
 	u.previewLRU.Delete(removed.Path)
 	var evicted []string
 	if f := u.beforeAssets.Delete(removed.Path); f != "" {
@@ -1740,6 +2102,7 @@ func (u *LiveUI) removeItemAtLocked(idx int) (bool, []string) {
 	if f := u.thumbAssets.Delete(removed.Path); f != "" {
 		evicted = append(evicted, f)
 	}
+	wasSelected := idx == u.selectedIdx
 	u.items = append(u.items[:idx], u.items[idx+1:]...)
 	if len(u.items) == 0 {
 		u.selectedIdx = 0
@@ -1754,15 +2117,19 @@ func (u *LiveUI) removeItemAtLocked(idx int) (bool, []string) {
 			evicted = append(evicted, u.afterSlotFile)
 			u.afterSlotFile = ""
 		}
+		u.resetTransientEditStateLocked()
 		u.cancelPreviewLocked()
 		return false, evicted
+	}
+	if idx < u.selectedIdx {
+		u.selectedIdx--
 	}
 	if u.selectedIdx >= len(u.items) {
 		u.selectedIdx = len(u.items) - 1
 	}
-	maxPage := max(0, (len(u.items)-1)/queuePageSize)
-	if u.queuePage > maxPage {
-		u.queuePage = maxPage
+	u.queuePage = u.selectedIdx / queuePageSize
+	if wasSelected {
+		u.resetTransientEditStateLocked()
 	}
 	u.syncSelectedPreviewFromCacheLocked()
 	return true, evicted
@@ -1771,18 +2138,19 @@ func (u *LiveUI) removeItemAtLocked(idx int) (bool, []string) {
 func (u *LiveUI) addPathsLocked(paths []string) {
 	seen := make(map[string]struct{}, len(u.items))
 	for _, it := range u.items {
-		seen[it.Path] = struct{}{}
+		seen[caseFoldPath(it.Path)] = struct{}{}
 	}
 	for _, p := range paths {
-		if _, exists := seen[p]; exists {
+		key := caseFoldPath(p)
+		if _, exists := seen[key]; exists {
 			continue
 		}
 		item, err := imgproc.ProbeFile(p)
 		if err != nil {
-			u.errorMsg = err.Error()
+			u.errorMsg = mapImgprocError(u, err)
 			continue
 		}
-		seen[p] = struct{}{}
+		seen[key] = struct{}{}
 		u.items = append(u.items, item)
 		if u.outDir == "" {
 			u.outDir = filepath.Join(filepath.Dir(p), "mtools-image-out")
@@ -1797,30 +2165,33 @@ func (u *LiveUI) startProbeWorkerLocked(paths []string, session *pluginapi.UISes
 	if u.probeCancel != nil {
 		u.probeCancel()
 	}
+	u.probeGen++
+	gen := u.probeGen
 	pCtx, pCancel := context.WithCancel(u.sessionCtx)
 	u.probeCancel = pCancel
 	u.probing = true
 	u.progressDone = 0
 	u.progressTotal = len(paths)
-	u.progressMsg = fmt.Sprintf("Scanning %d images...", len(paths))
+	u.progressMsg = u.t("queue.scanning", len(paths))
 	u.lastProgressRender = time.Time{}
 
 	existing := make(map[string]struct{}, len(u.items))
 	for _, it := range u.items {
-		existing[it.Path] = struct{}{}
+		existing[caseFoldPath(it.Path)] = struct{}{}
 	}
 
 	u.wg.Add(1)
-	go u.runProbeWorker(pCtx, paths, existing, session)
+	go u.runProbeWorker(pCtx, gen, paths, existing, session)
 }
 
-func (u *LiveUI) runProbeWorker(ctx context.Context, paths []string, existing map[string]struct{}, session *pluginapi.UISession) {
+func (u *LiveUI) runProbeWorker(ctx context.Context, gen uint64, paths []string, existing map[string]struct{}, session *pluginapi.UISession) {
 	defer u.wg.Done()
 
 	var unique []string
 	for _, p := range paths {
-		if _, ok := existing[p]; !ok {
-			existing[p] = struct{}{}
+		key := caseFoldPath(p)
+		if _, ok := existing[key]; !ok {
+			existing[key] = struct{}{}
 			unique = append(unique, p)
 		}
 	}
@@ -1857,31 +2228,35 @@ func (u *LiveUI) runProbeWorker(ctx context.Context, paths []string, existing ma
 
 		if ctx.Err() == nil {
 			u.mu.Lock()
-			if !u.closed {
+			if !u.closed && u.probeGen == gen {
+				curSet := make(map[string]struct{}, len(u.items))
+				for _, cur := range u.items {
+					curSet[caseFoldPath(cur.Path)] = struct{}{}
+				}
 				var lastErr string
+				failCount := 0
 				addedFirst := len(u.items) == 0
 				for i, it := range results {
 					if errs[i] != nil {
-						lastErr = errs[i].Error()
+						failCount++
+						lastErr = mapImgprocError(u, errs[i])
 						continue
 					}
 					if it == nil {
 						continue
 					}
-					dup := false
-					for _, cur := range u.items {
-						if cur.Path == it.Path {
-							dup = true
-							break
-						}
-					}
-					if dup {
+					key := caseFoldPath(it.Path)
+					if _, dup := curSet[key]; dup {
 						continue
 					}
+					curSet[key] = struct{}{}
 					u.items = append(u.items, *it)
 					if u.outDir == "" {
 						u.outDir = filepath.Join(filepath.Dir(it.Path), "mtools-image-out")
 					}
+				}
+				if failCount > 0 && session != nil {
+					session.Logger().Warn("batch probe had failures", "component", "liveui", "failed", failCount)
 				}
 				if lastErr != "" {
 					u.errorMsg = lastErr
@@ -1890,7 +2265,9 @@ func (u *LiveUI) runProbeWorker(ctx context.Context, paths []string, existing ma
 					u.selectedIdx = max(0, len(u.items)-1)
 				}
 				u.probing = false
-				u.progressMsg = ""
+				if !u.running && !u.downloadingAI && !u.downloadingInpaint {
+					u.progressMsg = ""
+				}
 				u.syncSelectedPreviewFromCacheLocked()
 				if len(u.items) > 0 {
 					u.scheduleThumbsLocked(session)
@@ -1908,9 +2285,11 @@ func (u *LiveUI) runProbeWorker(ctx context.Context, paths []string, existing ma
 	}
 
 	u.mu.Lock()
-	u.probing = false
-	if !u.running && !u.downloadingAI {
-		u.progressMsg = ""
+	if u.probeGen == gen {
+		u.probing = false
+		if !u.running && !u.downloadingAI && !u.downloadingInpaint {
+			u.progressMsg = ""
+		}
 	}
 	u.mu.Unlock()
 	u.renderThrottled(session, true)
@@ -2358,6 +2737,9 @@ type previewJobSnapshot struct {
 	bgGradAngle            int
 	bgImagePath            string
 	bgImageBlur            int
+	bgKeyHex               string
+	bgDecontaminate        bool
+	bgEdgeShift            int
 	edits                  imgproc.EditStack
 	dataDir                string
 	sharedToolsDir         string
@@ -2421,6 +2803,9 @@ func (u *LiveUI) runPreviewWorker(session *pluginapi.UISession) {
 			bgGradAngle:            u.bgGradAngle,
 			bgImagePath:            u.bgImagePath,
 			bgImageBlur:            u.bgImageBlur,
+			bgKeyHex:               u.bgKeyHex,
+			bgDecontaminate:        u.bgDecontaminate,
+			bgEdgeShift:            u.bgEdgeShift,
 			edits:                  item.Edits.Clone(),
 			dataDir:                u.dataDir,
 			sharedToolsDir:         u.sharedToolsDir,
@@ -2472,11 +2857,18 @@ func (u *LiveUI) runPreviewWorker(session *pluginapi.UISession) {
 				u.afterImgW = res.afterImgW
 				u.afterImgH = res.afterImgH
 			}
+			if snap.activeTab == "edit" {
+				u.editPreviewErr = res.editPreviewErr
+				u.afterTransparent = res.afterTransparent
+			}
 			u.recalcPreviewDisplayBoundsLocked()
 		} else {
 			// Discard unused assets created by canceled/stale preview run.
 			if res.afterAsset != "" {
 				toRemove = append(toRemove, res.afterAsset)
+			}
+			if res.beforeAsset != "" {
+				toRemove = append(toRemove, res.beforeAsset)
 			}
 		}
 		morePending := u.previewPending && !u.closed
@@ -2505,6 +2897,8 @@ type previewJobResult struct {
 	afterSummary        string
 	afterImgW           float64
 	afterImgH           float64
+	afterTransparent    bool
+	editPreviewErr      string
 }
 
 func executePreviewJob(ctx context.Context, snap previewJobSnapshot) previewJobResult {
@@ -2604,23 +2998,29 @@ func executePreviewJob(ctx context.Context, snap previewJobSnapshot) previewJobR
 		if previewImg == nil {
 			return out
 		}
+		kr, kg, kb := uint8(255), uint8(255), uint8(255)
+		if c, err := imgproc.ParseHexColor(snap.bgKeyHex); err == nil {
+			kr, kg, kb = c.R, c.G, c.B
+		}
 		spec := imgproc.BGRemoveSpec{
-			Mode:           snap.bgMode,
-			Tolerance:      snap.bgTolerance,
-			Feather:        snap.bgFeather,
-			KeyR:           255,
-			KeyG:           255,
-			KeyB:           255,
-			BgFill:         snap.bgFill,
-			BgColorHex:     snap.bgColorHex,
-			BgGradHex2:     snap.bgGradHex2,
-			BgGradAngle:    snap.bgGradAngle,
-			BgImagePath:    snap.bgImagePath,
-			BgImageBlur:    float64(snap.bgImageBlur),
-			ModelPath:      snap.customModelPath,
-			RuntimePath:    snap.customRTPath,
-			DataDir:        snap.dataDir,
-			SharedToolsDir: snap.sharedToolsDir,
+			Mode:               snap.bgMode,
+			Tolerance:          snap.bgTolerance,
+			Feather:            snap.bgFeather,
+			KeyR:               kr,
+			KeyG:               kg,
+			KeyB:               kb,
+			BgFill:             snap.bgFill,
+			BgColorHex:         snap.bgColorHex,
+			BgGradHex2:         snap.bgGradHex2,
+			BgGradAngle:        snap.bgGradAngle,
+			BgImagePath:        snap.bgImagePath,
+			BgImageBlur:        float64(snap.bgImageBlur),
+			DecontaminateEdges: snap.bgDecontaminate,
+			EdgeShift:          snap.bgEdgeShift,
+			ModelPath:          snap.customModelPath,
+			RuntimePath:        snap.customRTPath,
+			DataDir:            snap.dataDir,
+			SharedToolsDir:     snap.sharedToolsDir,
 		}
 		var afterImg image.Image = previewImg
 		if snap.bgMode == imgproc.BGRemoveAISubject {
@@ -2685,34 +3085,39 @@ func executePreviewJob(ctx context.Context, snap previewJobSnapshot) previewJobR
 		if previewImg == nil {
 			return out
 		}
+		workImg := imgproc.ApplyRotateCropResize(previewImg, snap.item.Crop, snap.item.RotateDeg, snap.item.FlipH, imgproc.ResizeSpec{
+			Mode: imgproc.ResizeNone,
+		})
 		aiSpec := imgproc.InpaintAISpec{
 			ModelPath:      snap.customInpaintModelPath,
 			RuntimePath:    snap.customRTPath,
 			DataDir:        snap.dataDir,
 			SharedToolsDir: snap.sharedToolsDir,
 		}
-		afterImg, err := imgproc.ApplyEditStack(ctx, previewImg, snap.edits, aiSpec)
+		afterImg, err := imgproc.ApplyEditStack(ctx, workImg, snap.edits, aiSpec)
 		if err != nil {
+			out.reuseBeforeForAfter = true
 			if errors.Is(err, imgproc.ErrMissingInpaintModel) {
-				out.reuseBeforeForAfter = true
 				out.afterSummary = "Inpaint AI Model Required"
+				out.editPreviewErr = "Inpaint AI Model Required"
 				return out
 			}
 			if errors.Is(err, imgproc.ErrInvalidAIModel) {
-				out.reuseBeforeForAfter = true
 				out.afterSummary = "Invalid Inpaint AI model"
+				out.editPreviewErr = "Invalid Inpaint AI model"
 				return out
 			}
 			if ctx.Err() != nil {
 				return out
 			}
-			out.reuseBeforeForAfter = true
-			out.afterSummary = err.Error()
+			out.afterSummary = mapImgprocError(nil, err)
+			out.editPreviewErr = out.afterSummary
 			return out
 		}
 		if ctx.Err() != nil {
 			return out
 		}
+		out.afterTransparent = imageHasTransparency(afterImg)
 		if snap.assetsDir != "" {
 			if data, err := encodeFastPNG(afterImg); err == nil {
 				name := fmt.Sprintf("after_%d.png", snap.afterSeq)
@@ -2882,8 +3287,57 @@ func (u *LiveUI) handleCropDragLocked(event pluginapi.UIEvent) {
 	u.items[u.selectedIdx].Crop = c.Clamp()
 }
 
+func imageHasTransparency(img image.Image) bool {
+	if img == nil {
+		return false
+	}
+	b := img.Bounds()
+	if b.Empty() {
+		return false
+	}
+	stepX := max(1, b.Dx()/64)
+	stepY := max(1, b.Dy()/64)
+	for y := b.Min.Y; y < b.Max.Y; y += stepY {
+		for x := b.Min.X; x < b.Max.X; x += stepX {
+			_, _, _, a := img.At(x, y).RGBA()
+			if a < 0xffff {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func centeredAspectCrop(item imgproc.ImageItem, targetAspect float64, autoOrient bool) imgproc.CropRect {
+	w, h := float64(item.Width), float64(item.Height)
+	if autoOrient && item.Meta.Orientation >= 5 && item.Meta.Orientation <= 8 {
+		w, h = h, w
+	}
+	if item.RotateDeg%180 != 0 {
+		w, h = h, w
+	}
+	if w <= 0 || h <= 0 || targetAspect <= 0 {
+		return imgproc.DefaultCropRect()
+	}
+	imgAspect := w / h
+	var nw, nh float64
+	if imgAspect > targetAspect {
+		nh = 0.9
+		nw = nh * targetAspect / imgAspect
+	} else {
+		nw = 0.9
+		nh = nw * imgAspect / targetAspect
+	}
+	return imgproc.CropRect{
+		X: (1 - nw) / 2,
+		Y: (1 - nh) / 2,
+		W: nw,
+		H: nh,
+	}.Clamp()
+}
+
 func (u *LiveUI) applyAspectToSelectedLocked(rw, rh float64) {
-	if len(u.items) == 0 || u.selectedIdx < 0 || u.selectedIdx >= len(u.items) || u.beforeW <= 0 || u.beforeH <= 0 {
+	if len(u.items) == 0 || u.selectedIdx < 0 || u.selectedIdx >= len(u.items) || u.beforeW <= 0 || u.beforeH <= 0 || rw <= 0 || rh <= 0 {
 		return
 	}
 	imgAspect := u.beforeW / u.beforeH
@@ -2904,13 +3358,39 @@ func (u *LiveUI) applyAspectToSelectedLocked(rw, rh float64) {
 	}.Clamp()
 }
 
+func (u *LiveUI) sampleOriginalColorAtLocked(nx, ny float64) (string, bool) {
+	if len(u.items) == 0 || u.selectedIdx < 0 || u.selectedIdx >= len(u.items) {
+		return "", false
+	}
+	img, ok := u.previewLRU.Get(u.items[u.selectedIdx].Path)
+	if !ok || img == nil {
+		return "", false
+	}
+	b := img.Bounds()
+	if b.Dx() <= 0 || b.Dy() <= 0 {
+		return "", false
+	}
+	px := b.Min.X + clampInt(int(math.Round(nx*float64(b.Dx()-1))), 0, b.Dx()-1)
+	py := b.Min.Y + clampInt(int(math.Round(ny*float64(b.Dy()-1))), 0, b.Dy()-1)
+	c := color.NRGBAModel.Convert(img.At(px, py)).(color.NRGBA)
+	return fmt.Sprintf("#%02X%02X%02X", c.R, c.G, c.B), true
+}
+
 func (u *LiveUI) buildBatchSpecLocked() imgproc.BatchSpec {
 	itemsCopy := make([]imgproc.ImageItem, len(u.items))
-	copy(itemsCopy, u.items)
+	for i := range u.items {
+		itemsCopy[i] = u.items[i]
+		itemsCopy[i].Edits = u.items[i].Edits.Clone()
+	}
 
-	outDir := u.outDir
+	outDir := imgproc.ExpandHomePath(u.outDir)
 	if outDir == "" && len(itemsCopy) > 0 {
 		outDir = filepath.Join(filepath.Dir(itemsCopy[0].Path), "mtools-image-out")
+	}
+
+	kr, kg, kb := uint8(255), uint8(255), uint8(255)
+	if c, err := imgproc.ParseHexColor(u.bgKeyHex); err == nil {
+		kr, kg, kb = c.R, c.G, c.B
 	}
 
 	spec := imgproc.BatchSpec{
@@ -2921,23 +3401,26 @@ func (u *LiveUI) buildBatchSpecLocked() imgproc.BatchSpec {
 		PreserveICC: u.preserveICC,
 		OutDir:      outDir,
 		Suffix:      u.suffix,
+		ApplyEdits:  u.applyEditsToExport,
 		BGRemove: imgproc.BGRemoveSpec{
-			Mode:           u.bgMode,
-			Tolerance:      u.bgTolerance,
-			Feather:        u.bgFeather,
-			KeyR:           255,
-			KeyG:           255,
-			KeyB:           255,
-			BgFill:         u.bgFill,
-			BgColorHex:     u.bgColorHex,
-			BgGradHex2:     u.bgGradHex2,
-			BgGradAngle:    u.bgGradAngle,
-			BgImagePath:    u.bgImagePath,
-			BgImageBlur:    float64(u.bgImageBlur),
-			ModelPath:      u.customModelPath,
-			RuntimePath:    u.customRTPath,
-			DataDir:        u.dataDir,
-			SharedToolsDir: u.sharedToolsDir,
+			Mode:               u.bgMode,
+			Tolerance:          u.bgTolerance,
+			Feather:            u.bgFeather,
+			KeyR:               kr,
+			KeyG:               kg,
+			KeyB:               kb,
+			BgFill:             u.bgFill,
+			BgColorHex:         u.bgColorHex,
+			BgGradHex2:         u.bgGradHex2,
+			BgGradAngle:        u.bgGradAngle,
+			BgImagePath:        u.bgImagePath,
+			BgImageBlur:        float64(u.bgImageBlur),
+			DecontaminateEdges: u.bgDecontaminate,
+			EdgeShift:          u.bgEdgeShift,
+			ModelPath:          u.customModelPath,
+			RuntimePath:        u.customRTPath,
+			DataDir:            u.dataDir,
+			SharedToolsDir:     u.sharedToolsDir,
 		},
 		EditAI: imgproc.InpaintAISpec{
 			ModelPath:      u.customInpaintModelPath,
@@ -3050,10 +3533,17 @@ func (u *LiveUI) runDownloadAIModel(ctx context.Context, session *pluginapi.UISe
 
 	u.mu.Lock()
 	u.downloadingAI = false
-	u.downloadCancel = nil
+	if !u.downloadingInpaint {
+		u.downloadCancel = nil
+	}
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
 			u.errorMsg = u.formatAIDownloadError(err)
+			if session != nil {
+				session.Logger().Error("ai model download failed", "error", pluginapi.RedactString(err.Error()))
+			}
+		} else if session != nil {
+			session.Logger().Info("ai model download canceled")
 		}
 		u.progressMsg = ""
 	} else {
@@ -3062,6 +3552,9 @@ func (u *LiveUI) runDownloadAIModel(ctx context.Context, session *pluginapi.UISe
 		u.refreshAIStatusLocked()
 		u.statusMsg = u.t("bg.ai_ready")
 		u.progressMsg = ""
+		if session != nil {
+			session.Logger().Info("ai model download completed")
+		}
 		if len(u.items) > 0 {
 			u.schedulePreviewLocked(0, session)
 		}
@@ -3072,29 +3565,35 @@ func (u *LiveUI) runDownloadAIModel(ctx context.Context, session *pluginapi.UISe
 
 func (u *LiveUI) runBatchJob(ctx context.Context, spec imgproc.BatchSpec, session *pluginapi.UISession) {
 	defer u.wg.Done()
-	j := imgproc.ImageJob{Spec: spec}
-	res, err := j.Run(ctx, func(p job.Progress) {
+	if session != nil {
+		session.Logger().Info("batch job started", "mode", spec.Mode, "files", len(spec.Items), "overwrite", spec.Overwrite)
+	}
+	res, err := imgproc.ProcessBatch(ctx, spec, func(done, total int, msg string) {
 		u.mu.Lock()
-		u.progressDone = int(p.Done)
-		u.progressTotal = int(p.Total)
-		u.progressMsg = p.Message
+		u.progressDone = done
+		u.progressTotal = total
+		u.progressMsg = msg
 		u.mu.Unlock()
 		u.renderThrottled(session, false)
 	})
 
 	var savedBytes int64
-	if err == nil && len(res.Outputs) > 0 {
-		var inTotal, outTotal int64
-		for _, it := range spec.Items {
-			inTotal += it.SizeBytes
+	if err == nil && res.TotalInputBytes > res.TotalOutputBytes && res.TotalOutputBytes > 0 {
+		savedBytes = res.TotalInputBytes - res.TotalOutputBytes
+	}
+
+	summaryText := ""
+	if err == nil {
+		if savedBytes > 0 {
+			summaryText = fmt.Sprintf("Processed %d image(s) • saved %s", res.Succeeded, humanBytes(savedBytes))
+		} else {
+			summaryText = fmt.Sprintf("Processed %d image(s)", res.Succeeded)
 		}
-		for _, outPath := range res.Outputs {
-			if st, serr := os.Stat(outPath); serr == nil {
-				outTotal += st.Size()
-			}
+		if res.Skipped > 0 {
+			summaryText += fmt.Sprintf(" • %d skipped", res.Skipped)
 		}
-		if inTotal > outTotal && outTotal > 0 {
-			savedBytes = inTotal - outTotal
+		if res.Failed > 0 {
+			summaryText += fmt.Sprintf(" • %d failed", res.Failed)
 		}
 	}
 
@@ -3112,6 +3611,23 @@ func (u *LiveUI) runBatchJob(ctx context.Context, spec imgproc.BatchSpec, sessio
 		}
 	}
 
+	var histErr error
+	if err == nil && u.history != nil {
+		u.mu.Lock()
+		u.historySeq++
+		seq := u.historySeq
+		u.mu.Unlock()
+		histErr = u.history.Add(imgproc.HistoryItem{
+			ID:          fmt.Sprintf("img-%d-%d", time.Now().UnixNano(), seq),
+			Operation:   spec.Mode,
+			Summary:     summaryText,
+			OutputDir:   spec.OutDir,
+			FileCount:   len(spec.Items),
+			SavedBytes:  savedBytes,
+			CompletedAt: time.Now(),
+		})
+	}
+
 	u.mu.Lock()
 	u.running = false
 	u.cancelJob = nil
@@ -3124,35 +3640,59 @@ func (u *LiveUI) runBatchJob(ctx context.Context, spec imgproc.BatchSpec, sessio
 
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, job.ErrCanceled) {
-			u.statusMsg = "Canceled"
+			u.statusMsg = u.t("status.canceled")
 			if session != nil {
 				session.Logger().Info("batch job canceled", "mode", spec.Mode)
 			}
 		} else {
-			u.errorMsg = err.Error()
+			u.errorMsg = mapImgprocError(u, err)
 			if session != nil {
-				session.Logger().Error("batch job failed", "mode", spec.Mode, "error", err.Error())
+				session.Logger().Error("batch job failed", "mode", spec.Mode, "error", pluginapi.RedactString(err.Error()))
 			}
 		}
 	} else {
-		u.statusMsg = res.Summary
+		u.statusMsg = summaryText
+		if u.itemOutcomes == nil {
+			u.itemOutcomes = make(map[string]batchOutcome, len(res.Results))
+		}
+		var firstOut string
+		var outputsCount int
+		for _, it := range res.Results {
+			switch {
+			case it.Err != nil:
+				u.itemOutcomes[caseFoldPath(it.InputPath)] = batchOutcome{
+					Status:  "failed",
+					ErrText: mapImgprocError(u, it.Err),
+				}
+			case it.Skipped:
+				u.itemOutcomes[caseFoldPath(it.InputPath)] = batchOutcome{
+					Status:     "skipped",
+					OutputPath: it.OutputPath,
+				}
+			default:
+				outputsCount++
+				var itemSaved int64
+				if it.InputBytes > it.OutputBytes && it.OutputBytes > 0 {
+					itemSaved = it.InputBytes - it.OutputBytes
+				}
+				u.itemOutcomes[caseFoldPath(it.InputPath)] = batchOutcome{
+					Status:     "done",
+					OutputPath: it.OutputPath,
+					SavedBytes: itemSaved,
+				}
+				if firstOut == "" && it.OutputPath != "" {
+					firstOut = it.OutputPath
+				}
+			}
+		}
+		if firstOut != "" && filepath.IsAbs(firstOut) && len(firstOut) <= 1024 {
+			u.lastOutPath = firstOut
+		}
 		if session != nil {
-			session.Logger().Info("batch job completed", "mode", spec.Mode, "files", len(spec.Items), "outputs", len(res.Outputs), "saved_bytes", savedBytes)
-		}
-		if len(res.Outputs) > 0 {
-			u.lastOutPath = res.Outputs[0]
-		}
-		if u.history != nil {
-			u.historySeq++
-			_ = u.history.Add(imgproc.HistoryItem{
-				ID:          fmt.Sprintf("img-%d-%d", time.Now().UnixNano(), u.historySeq),
-				Operation:   spec.Mode,
-				Summary:     res.Summary,
-				OutputDir:   spec.OutDir,
-				FileCount:   len(spec.Items),
-				SavedBytes:  savedBytes,
-				CompletedAt: time.Now(),
-			})
+			session.Logger().Info("batch job completed", "mode", spec.Mode, "files", len(spec.Items), "outputs", outputsCount, "failed", res.Failed, "skipped", res.Skipped, "saved_bytes", savedBytes)
+			if histErr != nil {
+				session.Logger().Warn("failed to record history item", "error", pluginapi.RedactString(histErr.Error()))
+			}
 		}
 		if spec.Overwrite && len(reprobed) > 0 {
 			for i := range u.items {
@@ -3161,6 +3701,7 @@ func (u *LiveUI) runBatchJob(ctx context.Context, spec imgproc.BatchSpec, sessio
 					probed.Crop = u.items[i].Crop
 					probed.RotateDeg = u.items[i].RotateDeg
 					probed.FlipH = u.items[i].FlipH
+					probed.Edits = u.items[i].Edits
 					u.items[i] = probed
 					u.previewLRU.Delete(p)
 					if f := u.beforeAssets.Delete(p); f != "" {

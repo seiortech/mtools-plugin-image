@@ -240,3 +240,45 @@ func BenchmarkApplyOrientation(b *testing.B) {
 		_ = ApplyOrientation(img, 6)
 	}
 }
+
+func TestBGRemoveValidationFeatherShiftDecontaminate(t *testing.T) {
+	empty := image.NewNRGBA(image.Rect(0, 0, 0, 0))
+	if _, err := RemoveBackgroundPureGo(context.Background(), empty, BGRemoveSpec{Mode: BGRemoveCornerFlood}); !errors.Is(err, ErrInvalidDimensions) {
+		t.Fatalf("expected ErrInvalidDimensions for 0x0 image, got %v", err)
+	}
+
+	src := createSubjectOnWhite()
+	out, err := RemoveBackgroundPureGo(context.Background(), src, BGRemoveSpec{
+		Mode:               BGRemoveColorKey,
+		KeyR:               252,
+		KeyG:               252,
+		KeyB:               250,
+		Tolerance:          20,
+		Feather:            100, // clamped to 64 internally
+		EdgeShift:          -2,
+		DecontaminateEdges: true,
+	})
+	if err != nil {
+		t.Fatalf("RemoveBackgroundPureGo ColorKey: %v", err)
+	}
+	if out.NRGBAAt(0, 0).A != 0 {
+		t.Fatalf("expected corner pixel transparent, got alpha=%d", out.NRGBAAt(0, 0).A)
+	}
+	if out.NRGBAAt(40, 40).A == 0 {
+		t.Fatal("expected center subject pixel opaque")
+	}
+
+	// Gradient endpoint parity check
+	comp, err := CompositeBackgroundWithSpec(context.Background(), out, BGRemoveSpec{
+		BgFill:      "gradient",
+		BgColorHex:  "#FFFFFF",
+		BgGradHex2:  "#000000",
+		BgGradAngle: 0,
+	})
+	if err != nil {
+		t.Fatalf("CompositeBackgroundWithSpec gradient: %v", err)
+	}
+	if comp.Bounds().Dx() != 80 {
+		t.Fatalf("unexpected composite width %d", comp.Bounds().Dx())
+	}
+}

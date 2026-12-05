@@ -13,14 +13,16 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bep/imagemeta"
 )
 
 var (
-	svgWidthRe   = regexp.MustCompile(`\bwidth\s*=\s*["']([0-9]+(?:\.[0-9]+)?)`)
-	svgHeightRe  = regexp.MustCompile(`\bheight\s*=\s*["']([0-9]+(?:\.[0-9]+)?)`)
-	svgViewBoxRe = regexp.MustCompile(`\bviewBox\s*=\s*["']\s*[-0-9.]+\s+[-0-9.]+\s+([0-9]+(?:\.[0-9]+)?)\s+([0-9]+(?:\.[0-9]+)?)`)
+	svgTagRe     = regexp.MustCompile(`(?is)<svg\b[^>]*>`)
+	svgWidthRe   = regexp.MustCompile(`\bwidth\s*=\s*["']\s*([0-9]+(?:\.[0-9]+)?)\s*(px)?\s*["']`)
+	svgHeightRe  = regexp.MustCompile(`\bheight\s*=\s*["']\s*([0-9]+(?:\.[0-9]+)?)\s*(px)?\s*["']`)
+	svgViewBoxRe = regexp.MustCompile(`\bviewBox\s*=\s*["']\s*[-+0-9.eE]+[\s,]+[-+0-9.eE]+[\s,]+([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)[\s,]+([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)`)
 )
 
 // ProbeFile inspects an image file's format, dimensions, size, and EXIF/XMP/GPS/ICC metadata
@@ -34,7 +36,7 @@ func ProbeFile(path string) (ImageItem, error) {
 		return ImageItem{}, fmt.Errorf("%w: not a regular file", ErrUnsupportedFormat)
 	}
 
-	fmtKind := DetectFormatFromExt(path)
+	fmtKind := DetectFormatFromFile(path)
 	if fmtKind == "" {
 		return ImageItem{}, fmt.Errorf("%w: %s", ErrUnsupportedFormat, filepath.Ext(path))
 	}
@@ -61,11 +63,15 @@ func ProbeFile(path string) (ImageItem, error) {
 		w, h := parseSVGDimensions(data)
 		item.Width = w
 		item.Height = h
-		if svgCommentRe.Match(data) || svgMetadataRe.Match(data) {
+		if svgCommentRe.Match(data) || svgMetadataRe.Match(data) || svgRDFRe.Match(data) || svgSodipodiRe.Match(data) {
 			item.Meta.HasXMP = true
 			item.Meta.TagCount = 1
 		}
 		return item, nil
+	}
+
+	if info.Size() > MaxRawFileBytes {
+		return ImageItem{}, ErrImageTooLarge
 	}
 
 	f, err := os.Open(path)
@@ -76,12 +82,13 @@ func ProbeFile(path string) (ImageItem, error) {
 
 	if imFmt, ok := toImagemetaFormat(fmtKind); ok {
 		var makeStr, modelStr string
-		var latStr, lonStr string
+		var latStr, lonStr, latRef, lonRef string
 		meta := MetadataSummary{Orientation: 1}
 
 		res, err := imagemeta.Decode(imagemeta.Options{
 			R:           f,
 			ImageFormat: imFmt,
+			Timeout:     2 * time.Second,
 			Sources:     imagemeta.EXIF | imagemeta.IPTC | imagemeta.XMP | imagemeta.CONFIG,
 			ShouldHandleTag: func(ti imagemeta.TagInfo) bool {
 				return true
@@ -121,6 +128,12 @@ func ProbeFile(path string) (ImageItem, error) {
 				case "GPSLongitude":
 					meta.HasGPS = true
 					lonStr = fmt.Sprint(ti.Value)
+				case "GPSLatitudeRef":
+					latRef = strings.TrimSpace(fmt.Sprint(ti.Value))
+				case "GPSLongitudeRef":
+					lonRef = strings.TrimSpace(fmt.Sprint(ti.Value))
+				case "GPSAltitude", "GPSPosition", "GPSImgDirection":
+					meta.HasGPS = true
 				}
 				return nil
 			},
@@ -128,6 +141,11 @@ func ProbeFile(path string) (ImageItem, error) {
 		if err == nil {
 			item.Width = res.ImageConfig.Width
 			item.Height = res.ImageConfig.Height
+			// bep/imagemeta already rotates AVIF ImageConfig by irot, and DecodeImage
+			// enables avif.Options{AutoRotate: true}, so prevent double-swap.
+			if fmtKind == FormatAVIF {
+				meta.Orientation = 1
+			}
 		}
 		if makeStr != "" || modelStr != "" {
 			if strings.HasPrefix(strings.ToLower(modelStr), strings.ToLower(makeStr)) {
@@ -138,6 +156,12 @@ func ProbeFile(path string) (ImageItem, error) {
 		}
 		if meta.HasGPS {
 			if latStr != "" && lonStr != "" {
+				if latRef != "" {
+					latStr += " " + latRef
+				}
+				if lonRef != "" {
+					lonStr += " " + lonRef
+				}
 				meta.GPSLabel = latStr + ", " + lonStr
 			} else {
 				meta.GPSLabel = "GPS coordinates embedded"
@@ -158,6 +182,9 @@ func ProbeFile(path string) (ImageItem, error) {
 	if item.Width <= 0 || item.Height <= 0 {
 		return ImageItem{}, fmt.Errorf("%w: unreadable or corrupt image", ErrUnsupportedFormat)
 	}
+	if err := validateImageDimensions(item.Width, item.Height); err != nil {
+		return ImageItem{}, err
+	}
 
 	item.Meta.HasICC = detectHasICC(f, fmtKind)
 	return item, nil
@@ -167,12 +194,12 @@ func detectHasICC(r io.ReadSeeker, fmtKind ImageFormat) bool {
 	if _, err := r.Seek(0, io.SeekStart); err != nil {
 		return false
 	}
-	var hdr [64 * 1024]byte
-	n, err := io.ReadFull(r, hdr[:])
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+	// Stream up to 4 MiB of header/segment data so large EXIF/APP13 segments don't hide APP2/iCCP.
+	const maxScanBytes = 4 << 20
+	buf, err := io.ReadAll(io.LimitReader(r, maxScanBytes))
+	if err != nil && len(buf) == 0 {
 		return false
 	}
-	buf := hdr[:n]
 	switch fmtKind {
 	case FormatJPG:
 		if len(buf) < 4 || buf[0] != 0xff || buf[1] != 0xd8 {
@@ -250,6 +277,8 @@ func detectHasICC(r io.ReadSeeker, fmtKind ImageFormat) bool {
 			}
 			i += 8 + int(padded)
 		}
+	case FormatAVIF:
+		return bytes.Contains(buf, []byte("colrprof")) || bytes.Contains(buf, []byte("colrrICC"))
 	}
 	return false
 }
@@ -270,23 +299,27 @@ func toImagemetaFormat(f ImageFormat) (imagemeta.ImageFormat, bool) {
 }
 
 func parseSVGDimensions(data []byte) (int, int) {
+	tag := svgTagRe.Find(data)
+	if len(tag) == 0 {
+		tag = data[:min(len(data), 4096)]
+	}
 	w, h := 0, 0
-	if m := svgWidthRe.FindSubmatch(data); len(m) == 2 {
-		if v, err := strconv.ParseFloat(string(m[1]), 64); err == nil && v > 0 {
+	if m := svgWidthRe.FindSubmatch(tag); len(m) >= 2 {
+		if v, err := strconv.ParseFloat(string(m[1]), 64); err == nil && v > 0 && v <= MaxDecodeEdge {
 			w = int(v + 0.5)
 		}
 	}
-	if m := svgHeightRe.FindSubmatch(data); len(m) == 2 {
-		if v, err := strconv.ParseFloat(string(m[1]), 64); err == nil && v > 0 {
+	if m := svgHeightRe.FindSubmatch(tag); len(m) >= 2 {
+		if v, err := strconv.ParseFloat(string(m[1]), 64); err == nil && v > 0 && v <= MaxDecodeEdge {
 			h = int(v + 0.5)
 		}
 	}
 	if w == 0 || h == 0 {
-		if m := svgViewBoxRe.FindSubmatch(data); len(m) == 3 {
-			if vw, err := strconv.ParseFloat(string(m[1]), 64); err == nil && vw > 0 && w == 0 {
+		if m := svgViewBoxRe.FindSubmatch(tag); len(m) == 3 {
+			if vw, err := strconv.ParseFloat(string(m[1]), 64); err == nil && vw > 0 && vw <= MaxDecodeEdge && w == 0 {
 				w = int(vw + 0.5)
 			}
-			if vh, err := strconv.ParseFloat(string(m[2]), 64); err == nil && vh > 0 && h == 0 {
+			if vh, err := strconv.ParseFloat(string(m[2]), 64); err == nil && vh > 0 && vh <= MaxDecodeEdge && h == 0 {
 				h = int(vh + 0.5)
 			}
 		}

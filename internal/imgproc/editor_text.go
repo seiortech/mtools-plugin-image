@@ -123,28 +123,58 @@ func RenderTextOp(dst *image.NRGBA, op TextOp) {
 		}
 	}
 
-	d := font.Drawer{Dst: layer, Face: face}
-	outlineRadius := max(1, int(math.Round(fontSize*0.06)))
+	textMask := image.NewAlpha(image.Rect(0, 0, layerW, layerH))
+	d := font.Drawer{Dst: textMask, Face: face, Src: image.Opaque}
 	for i, line := range lines {
 		baseline := pad + i*lineH + ascent
 		if baseline > layerH+ascent {
 			break
 		}
-		if hasOutline {
-			d.Src = image.NewUniform(outlineCol)
-			for oy := -outlineRadius; oy <= outlineRadius; oy++ {
-				for ox := -outlineRadius; ox <= outlineRadius; ox++ {
-					if ox == 0 && oy == 0 {
-						continue
+		d.Dot = fixed.P(pad, baseline)
+		d.DrawString(line)
+	}
+
+	if hasOutline {
+		outlineRadius := max(1, min(int(math.Round(fontSize*0.06)), 24))
+		r2 := outlineRadius * outlineRadius
+		outMask := make([]uint8, layerW*layerH)
+		for y := 0; y < layerH; y++ {
+			for x := 0; x < layerW; x++ {
+				a := textMask.AlphaAt(x, y).A
+				if a == 0 {
+					continue
+				}
+				y0, y1 := max(0, y-outlineRadius), min(layerH-1, y+outlineRadius)
+				x0, x1 := max(0, x-outlineRadius), min(layerW-1, x+outlineRadius)
+				for ny := y0; ny <= y1; ny++ {
+					dy := ny - y
+					dy2 := dy * dy
+					row := ny * layerW
+					for nx := x0; nx <= x1; nx++ {
+						dx := nx - x
+						if dx*dx+dy2 <= r2 && a > outMask[row+nx] {
+							outMask[row+nx] = a
+						}
 					}
-					d.Dot = fixed.P(pad+ox, baseline+oy)
-					d.DrawString(line)
 				}
 			}
 		}
-		d.Src = image.NewUniform(fgCol)
-		d.Dot = fixed.P(pad, baseline)
-		d.DrawString(line)
+		for y := 0; y < layerH; y++ {
+			row := y * layerW
+			for x := 0; x < layerW; x++ {
+				if ma := outMask[row+x]; ma > 0 {
+					blendPixelNRGBA(layer, x, y, outlineCol, float64(ma)/255.0)
+				}
+			}
+		}
+	}
+
+	for y := 0; y < layerH; y++ {
+		for x := 0; x < layerW; x++ {
+			if ma := textMask.AlphaAt(x, y).A; ma > 0 {
+				blendPixelNRGBA(layer, x, y, fgCol, float64(ma)/255.0)
+			}
+		}
 	}
 
 	compositeLayerOver(dst, layer, rx, ry, opacity)
@@ -153,24 +183,87 @@ func RenderTextOp(dst *image.NRGBA, op TextOp) {
 func wrapTextLines(face font.Face, text string, maxW int) []string {
 	var out []string
 	for _, para := range strings.Split(text, "\n") {
-		words := strings.Fields(para)
-		if len(words) == 0 {
+		if para == "" {
 			out = append(out, "")
 			continue
 		}
-		cur := words[0]
-		for _, w := range words[1:] {
-			cand := cur + " " + w
+		// Split preserving whitespace tokens for monospace fidelity, with rune-level wrap for long/CJK runs.
+		tokens := splitPreservingSpaces(para)
+		cur := ""
+		for _, tok := range tokens {
+			if cur == "" {
+				if font.MeasureString(face, tok).Ceil() <= maxW {
+					cur = tok
+				} else {
+					parts := wrapRunes(face, tok, maxW)
+					out = append(out, parts[:len(parts)-1]...)
+					cur = parts[len(parts)-1]
+				}
+				continue
+			}
+			cand := cur + tok
 			if font.MeasureString(face, cand).Ceil() <= maxW {
 				cur = cand
 			} else {
-				out = append(out, cur)
-				cur = w
+				out = append(out, strings.TrimRight(cur, " \t"))
+				trimmed := strings.TrimLeft(tok, " \t")
+				if trimmed == "" {
+					cur = ""
+				} else if font.MeasureString(face, trimmed).Ceil() <= maxW {
+					cur = trimmed
+				} else {
+					parts := wrapRunes(face, trimmed, maxW)
+					out = append(out, parts[:len(parts)-1]...)
+					cur = parts[len(parts)-1]
+				}
 			}
 		}
-		out = append(out, cur)
+		if cur != "" {
+			out = append(out, cur)
+		}
 	}
 	return out
+}
+
+func splitPreservingSpaces(s string) []string {
+	var tokens []string
+	start := 0
+	inSpace := false
+	for i, r := range s {
+		sp := r == ' ' || r == '\t'
+		if i == 0 {
+			inSpace = sp
+			continue
+		}
+		if sp != inSpace {
+			tokens = append(tokens, s[start:i])
+			start = i
+			inSpace = sp
+		}
+	}
+	tokens = append(tokens, s[start:])
+	return tokens
+}
+
+func wrapRunes(face font.Face, s string, maxW int) []string {
+	var lines []string
+	cur := ""
+	for _, r := range s {
+		cand := cur + string(r)
+		if cur != "" && font.MeasureString(face, cand).Ceil() > maxW {
+			lines = append(lines, cur)
+			cur = string(r)
+		} else {
+			cur = cand
+		}
+	}
+	if cur != "" {
+		lines = append(lines, cur)
+	}
+	if len(lines) == 0 {
+		return []string{""}
+	}
+	return lines
 }
 
 func fillRectNRGBA(dst *image.NRGBA, x0, y0, w, h int, c color.RGBA) {

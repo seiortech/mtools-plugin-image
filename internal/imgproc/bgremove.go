@@ -47,7 +47,7 @@ func RemoveBackgroundPureGo(ctx context.Context, src image.Image, spec BGRemoveS
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
 	if w <= 0 || h <= 0 {
-		return image.NewNRGBA(image.Rect(0, 0, 1, 1)), nil
+		return nil, ErrInvalidDimensions
 	}
 
 	tol := spec.Tolerance
@@ -59,7 +59,8 @@ func RemoveBackgroundPureGo(ctx context.Context, src image.Image, spec BGRemoveS
 	}
 	// Map 1..100 tolerance to Euclidean RGB distance (max ~441.67).
 	maxDist := float64(tol) * 2.2
-	feather := float64(max(0, spec.Feather)) * 2.5
+	featherPx := min(max(0, spec.Feather), 64)
+	feather := float64(featherPx) * 2.5
 
 	dst := imageToNRGBACopy(src)
 
@@ -72,9 +73,9 @@ func RemoveBackgroundPureGo(ctx context.Context, src image.Image, spec BGRemoveS
 		if thresh > 0.96 {
 			thresh = 0.96
 		}
-		var alphaLUT [1025]uint8
-		for i := 0; i <= 1024; i++ {
-			lum := float64(i) / 1024.0
+		var alphaLUT [1021]uint8
+		for i := 0; i <= 1020; i++ {
+			lum := float64(i) / 1020.0
 			if lum >= thresh {
 				alphaLUT[i] = 0
 				continue
@@ -98,8 +99,8 @@ func RemoveBackgroundPureGo(ctx context.Context, src image.Image, spec BGRemoveS
 				}
 				r, g, bl := int(dst.Pix[off]), int(dst.Pix[off+1]), int(dst.Pix[off+2])
 				lumIdx := (306*r + 601*g + 117*bl) >> 8
-				if lumIdx > 1024 {
-					lumIdx = 1024
+				if lumIdx > 1020 {
+					lumIdx = 1020
 				}
 				scale := alphaLUT[lumIdx]
 				if scale == 0 {
@@ -111,6 +112,15 @@ func RemoveBackgroundPureGo(ctx context.Context, src image.Image, spec BGRemoveS
 					dst.Pix[off+3] = uint8((uint16(a)*uint16(scale) + 127) / 255)
 				}
 			}
+		}
+		if featherPx > 0 {
+			applyAlphaFeather(dst, featherPx)
+		}
+		if spec.EdgeShift != 0 {
+			shiftAlphaEdge(dst, spec.EdgeShift)
+		}
+		if spec.DecontaminateEdges {
+			decontaminateEdges(dst)
 		}
 		return dst, nil
 
@@ -135,6 +145,9 @@ func RemoveBackgroundPureGo(ctx context.Context, src image.Image, spec BGRemoveS
 				db := int32(dst.Pix[off+2]) - kb
 				d2 := dr*dr + dg*dg + db*db
 				if d2 <= maxDistSq {
+					dst.Pix[off] = 0
+					dst.Pix[off+1] = 0
+					dst.Pix[off+2] = 0
 					dst.Pix[off+3] = 0
 				} else if feather > 0 && d2 < maxFeatherSq {
 					d := math.Sqrt(float64(d2))
@@ -143,20 +156,19 @@ func RemoveBackgroundPureGo(ctx context.Context, src image.Image, spec BGRemoveS
 				}
 			}
 		}
+		if featherPx > 0 {
+			applyAlphaFeather(dst, featherPx)
+		}
+		if spec.EdgeShift != 0 {
+			shiftAlphaEdge(dst, spec.EdgeShift)
+		}
+		if spec.DecontaminateEdges {
+			decontaminateEdges(dst)
+		}
 		return dst, nil
 
 	default: // BGRemoveCornerFlood (scanline flood fill)
-		corners := [4][2]int{{0, 0}, {w - 1, 0}, {0, h - 1}, {w - 1, h - 1}}
-		var sumR, sumG, sumB int
-		for _, pt := range corners {
-			off := pt[1]*dst.Stride + pt[0]*4
-			sumR += int(dst.Pix[off])
-			sumG += int(dst.Pix[off+1])
-			sumB += int(dst.Pix[off+2])
-		}
-		bgR := int32((sumR + 2) / 4)
-		bgG := int32((sumG + 2) / 4)
-		bgB := int32((sumB + 2) / 4)
+		bgR, bgG, bgB := estimateBorderBackgroundRGB(dst)
 
 		maxDistSq := int32(maxDist * maxDist)
 		totalFeather := maxDist + feather
@@ -259,7 +271,199 @@ func RemoveBackgroundPureGo(ctx context.Context, src image.Image, spec BGRemoveS
 				}
 			}
 		}
+		if featherPx > 0 {
+			applyAlphaFeather(dst, featherPx)
+		}
+		if spec.EdgeShift != 0 {
+			shiftAlphaEdge(dst, spec.EdgeShift)
+		}
+		if spec.DecontaminateEdges {
+			decontaminateEdges(dst)
+		}
 		return dst, nil
+	}
+}
+
+func estimateBorderBackgroundRGB(dst *image.NRGBA) (int32, int32, int32) {
+	b := dst.Bounds()
+	w, h := b.Dx(), b.Dy()
+	var sumR, sumG, sumB, cnt int
+	sample := func(x, y int) {
+		off := y*dst.Stride + x*4
+		if dst.Pix[off+3] < 128 {
+			return
+		}
+		sumR += int(dst.Pix[off])
+		sumG += int(dst.Pix[off+1])
+		sumB += int(dst.Pix[off+2])
+		cnt++
+	}
+	// Prioritize top/left/right corners + top edge samples so portrait shoulders at bottom corners don't skew.
+	sample(0, 0)
+	sample(w-1, 0)
+	if cnt == 0 {
+		sample(0, h-1)
+		sample(w-1, h-1)
+	}
+	if cnt == 0 {
+		step := max(1, w/8)
+		for x := 0; x < w; x += step {
+			sample(x, 0)
+		}
+	}
+	if cnt == 0 {
+		return 255, 255, 255
+	}
+	return int32((sumR + cnt/2) / cnt), int32((sumG + cnt/2) / cnt), int32((sumB + cnt/2) / cnt)
+}
+
+// applyAlphaFeather smooths the alpha channel around semi-transparent/opaque edges
+// using a fast separable box blur, zeroing RGB where alpha becomes 0.
+func applyAlphaFeather(dst *image.NRGBA, radius int) {
+	radius = min(max(radius, 0), 64)
+	if radius == 0 || dst == nil {
+		return
+	}
+	b := dst.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 1 || h <= 1 {
+		return
+	}
+	// Scale UI feather slider (1..30) to a subtle pixel blur radius (1..10).
+	r := max(1, min(radius/3+1, 10))
+	tmp := make([]uint8, w*h)
+	for y := 0; y < h; y++ {
+		row := y * dst.Stride
+		sum := 0
+		win := 2*r + 1
+		for x := -r; x <= r; x++ {
+			cx := min(max(x, 0), w-1)
+			sum += int(dst.Pix[row+cx*4+3])
+		}
+		for x := 0; x < w; x++ {
+			tmp[y*w+x] = uint8(sum / win)
+			xOut := min(max(x-r, 0), w-1)
+			xIn := min(max(x+r+1, 0), w-1)
+			sum += int(dst.Pix[row+xIn*4+3]) - int(dst.Pix[row+xOut*4+3])
+		}
+	}
+	for x := 0; x < w; x++ {
+		sum := 0
+		win := 2*r + 1
+		for y := -r; y <= r; y++ {
+			cy := min(max(y, 0), h-1)
+			sum += int(tmp[cy*w+x])
+		}
+		for y := 0; y < h; y++ {
+			off := y*dst.Stride + x*4
+			origA := dst.Pix[off+3]
+			blurred := uint8(sum / win)
+			// Only feather near edges (never make fully transparent interior opaque).
+			if origA == 0 && blurred < 8 {
+				blurred = 0
+			}
+			dst.Pix[off+3] = blurred
+			if blurred == 0 {
+				dst.Pix[off] = 0
+				dst.Pix[off+1] = 0
+				dst.Pix[off+2] = 0
+			}
+			yOut := min(max(y-r, 0), h-1)
+			yIn := min(max(y+r+1, 0), h-1)
+			sum += int(tmp[yIn*w+x]) - int(tmp[yOut*w+x])
+		}
+	}
+}
+
+// shiftAlphaEdge erodes (shift < 0) or dilates (shift > 0) the alpha matte by |shift| pixels.
+func shiftAlphaEdge(dst *image.NRGBA, shift int) {
+	if dst == nil || shift == 0 {
+		return
+	}
+	r := min(max(absInt(shift), 1), 4)
+	b := dst.Bounds()
+	w, h := b.Dx(), b.Dy()
+	orig := make([]uint8, w*h)
+	for y := 0; y < h; y++ {
+		row := y * dst.Stride
+		for x := 0; x < w; x++ {
+			orig[y*w+x] = dst.Pix[row+x*4+3]
+		}
+	}
+	erode := shift < 0
+	for y := 0; y < h; y++ {
+		row := y * dst.Stride
+		for x := 0; x < w; x++ {
+			val := orig[y*w+x]
+			for dy := -r; dy <= r; dy++ {
+				ny := min(max(y+dy, 0), h-1)
+				nRow := ny * w
+				for dx := -r; dx <= r; dx++ {
+					nx := min(max(x+dx, 0), w-1)
+					v := orig[nRow+nx]
+					if erode {
+						if v < val {
+							val = v
+						}
+					} else if v > val {
+						val = v
+					}
+				}
+			}
+			off := row + x*4
+			dst.Pix[off+3] = val
+			if val == 0 {
+				dst.Pix[off] = 0
+				dst.Pix[off+1] = 0
+				dst.Pix[off+2] = 0
+			}
+		}
+	}
+}
+
+// decontaminateEdges replaces color-contaminated semi-transparent edge RGB
+// with the nearest opaque foreground pixel color to eliminate halos.
+func decontaminateEdges(dst *image.NRGBA) {
+	if dst == nil {
+		return
+	}
+	b := dst.Bounds()
+	w, h := b.Dx(), b.Dy()
+	for y := 0; y < h; y++ {
+		row := y * dst.Stride
+		for x := 0; x < w; x++ {
+			off := row + x*4
+			a := dst.Pix[off+3]
+			if a == 0 || a >= 245 {
+				continue
+			}
+			var sr, sg, sb, cnt int
+			for dy := -2; dy <= 2; dy++ {
+				ny := y + dy
+				if ny < 0 || ny >= h {
+					continue
+				}
+				nRow := ny * dst.Stride
+				for dx := -2; dx <= 2; dx++ {
+					nx := x + dx
+					if nx < 0 || nx >= w {
+						continue
+					}
+					no := nRow + nx*4
+					if dst.Pix[no+3] >= 245 {
+						sr += int(dst.Pix[no])
+						sg += int(dst.Pix[no+1])
+						sb += int(dst.Pix[no+2])
+						cnt++
+					}
+				}
+			}
+			if cnt > 0 {
+				dst.Pix[off] = uint8(sr / cnt)
+				dst.Pix[off+1] = uint8(sg / cnt)
+				dst.Pix[off+2] = uint8(sb / cnt)
+			}
+		}
 	}
 }
 
@@ -335,9 +539,11 @@ func compositeLinearGradient(ctx context.Context, fg *image.NRGBA, c1, c2 color.
 	dx := math.Cos(rad)
 	dy := math.Sin(rad)
 
-	// Project 4 corners to find min/max along gradient axis.
+	// Project 4 pixel corners to find min/max along gradient axis.
 	minP, maxP := math.Inf(1), math.Inf(-1)
-	for _, pt := range [4][2]float64{{0, 0}, {float64(w), 0}, {0, float64(h)}, {float64(w), float64(h)}} {
+	fw := float64(max(w-1, 1))
+	fh := float64(max(h-1, 1))
+	for _, pt := range [4][2]float64{{0, 0}, {fw, 0}, {0, fh}, {fw, fh}} {
 		p := pt[0]*dx + pt[1]*dy
 		if p < minP {
 			minP = p
@@ -388,7 +594,13 @@ func compositeBackdropImage(ctx context.Context, fg *image.NRGBA, bgPath string,
 	if err != nil {
 		return nil, err
 	}
-	filled := imaging.Fill(bgImg, w, h, imaging.Center, imaging.Linear)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	filled := imaging.Fill(bgImg, w, h, imaging.Center, imaging.Lanczos)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if blurSigma > 0 {
 		if blurSigma > 40 {
 			blurSigma = 40

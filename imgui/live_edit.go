@@ -24,6 +24,8 @@ var editPaletteHexes = [14]string{
 
 func (u *LiveUI) initEditDefaults() {
 	u.editTool = "eraser"
+	u.editBrushMode = imgproc.BrushPaint
+	u.editCalloutNext = 1
 	u.editColorHex = "#D93829"
 	u.editColor2Hex = "#4A5D45"
 	u.editGradAngle = 45
@@ -132,9 +134,6 @@ func parseCanvasPoints(val string, canvasW, canvasH float64) []imgproc.PointNorm
 }
 
 func (u *LiveUI) activeEditCanvasDimsLocked() (float64, float64) {
-	if !u.editCompare && u.afterW > 0 && u.afterH > 0 {
-		return u.afterW, u.afterH
-	}
 	if u.afterW > 0 && u.afterH > 0 {
 		return u.afterW, u.afterH
 	}
@@ -198,16 +197,51 @@ func (u *LiveUI) handleEditEventLocked(event pluginapi.UIEvent, session *plugina
 	previewDelay = -1
 	it := u.currentItemLocked()
 
+	if u.running {
+		switch event.Node {
+		case "btn.edit_compare", "btn.edit_peek_orig":
+			// Allow view-only toggles while batch job is running.
+		default:
+			if strings.HasPrefix(event.Node, "edit.") || strings.HasPrefix(event.Node, "btn.edit_") ||
+				strings.HasPrefix(event.Node, "chk.edit_") || strings.HasPrefix(event.Node, "slider.edit_") ||
+				strings.HasPrefix(event.Node, "btn.inpaint_") {
+				return true, false, -1
+			}
+		}
+	}
+
 	if strings.HasPrefix(event.Node, "edit.tool.") {
 		tool := strings.TrimPrefix(event.Node, "edit.tool.")
 		switch tool {
-		case "eraser", "brush", "fill", "text", "redact", "shape", "clone", "adjust", "watermark":
+		case "eraser", "brush", "fill", "text", "callout", "redact", "shape", "clone", "adjust", "watermark":
 			u.editTool = tool
 			u.editEyedropper = false
 			u.editClonePicking = false
 			if tool == "eraser" {
 				u.refreshInpaintAIStatusLocked()
 			}
+			return true, true, -1
+		}
+		return true, false, -1
+	}
+
+	if strings.HasPrefix(event.Node, "btn.edit_vis.") {
+		id := strings.TrimPrefix(event.Node, "btn.edit_vis.")
+		if it != nil && it.Edits.ToggleVisibility(id) {
+			return true, true, 15 * time.Millisecond
+		}
+		return true, false, -1
+	}
+
+	if strings.HasPrefix(event.Node, "btn.edit_swatch.") {
+		hex := strings.TrimPrefix(event.Node, "btn.edit_swatch.")
+		if !strings.HasPrefix(hex, "#") {
+			hex = "#" + hex
+		}
+		if col, err := imgproc.ParseHexColor(hex); err == nil {
+			u.editColorHex = imgproc.FormatHexColor(col)
+			u.editColorInput = ""
+			u.editColorErr = ""
 			return true, true, -1
 		}
 		return true, false, -1
@@ -227,6 +261,18 @@ func (u *LiveUI) handleEditEventLocked(event pluginapi.UIEvent, session *plugina
 			return true, false, -1
 		}
 		u.editTextSelectedID = id
+		for _, op := range it.Edits.Ops {
+			if op.ID == id && op.Text != nil {
+				u.editTextDraft = op.Text.Text
+				u.editTextFont = op.Text.FontStyle
+				if op.Text.FontSizeFrac > 0 {
+					u.editTextSize = clampInt(int(math.Round(op.Text.FontSizeFrac*500.0)), 12, 120)
+				}
+				u.editTextHasBox = op.Text.BgColorHex != ""
+				u.editTextOutline = op.Text.OutlineColorHex != ""
+				break
+			}
+		}
 		if event.Kind == pluginapi.UIEventDragEnd || event.Kind == pluginapi.UIEventResize {
 			cw, ch := u.activeEditCanvasDimsLocked()
 			parts := strings.Split(event.Value, ",")
@@ -290,6 +336,7 @@ func (u *LiveUI) handleEditEventLocked(event pluginapi.UIEvent, session *plugina
 					colIdx := clampInt(int(x/40.0), 0, 6)
 					rowIdx := clampInt(int(y/32.0), 0, 1)
 					u.editColorHex = editPaletteHexes[rowIdx*7+colIdx]
+					u.editColorInput = ""
 					u.editColorErr = ""
 					return true, true, -1
 				}
@@ -415,11 +462,17 @@ func (u *LiveUI) handleEditEventLocked(event pluginapi.UIEvent, session *plugina
 		return true, false, -1
 	case "edit.color2_hex":
 		raw := strings.TrimSpace(event.Value)
+		if raw == "" {
+			u.editColorErr = ""
+			return true, false, -1
+		}
 		if col, err := imgproc.ParseHexColor(raw); err == nil {
 			u.editColor2Hex = imgproc.FormatHexColor(col)
+			u.editColorErr = ""
 			return true, true, -1
 		}
-		return true, false, -1
+		u.editColorErr = u.t("edit.invalid_hex")
+		return true, true, -1
 	case "edit.grad_angle":
 		if deg, err := strconv.Atoi(strings.TrimSpace(event.Value)); err == nil {
 			u.editGradAngle = deg
@@ -515,7 +568,7 @@ func (u *LiveUI) handleEditEventLocked(event pluginapi.UIEvent, session *plugina
 				return true, true, 120 * time.Millisecond
 			}
 		}
-		return true, false, -1
+		return true, true, -1
 	case "edit.text_font":
 		switch event.Value {
 		case string(imgproc.FontSans), string(imgproc.FontBold), string(imgproc.FontItalic), string(imgproc.FontMono):
@@ -667,13 +720,23 @@ func (u *LiveUI) handleEditEventLocked(event pluginapi.UIEvent, session *plugina
 	case "chk.edit_wm_enabled":
 		if it != nil {
 			it.Edits.Watermark.Enabled = !it.Edits.Watermark.Enabled
-			if it.Edits.Watermark.Enabled && it.Edits.Watermark.Text == "" && it.Edits.Watermark.Kind == "" {
+			if it.Edits.Watermark.Enabled && it.Edits.Watermark.Kind == "" {
 				it.Edits.Watermark.Kind = "text"
-				it.Edits.Watermark.Text = "mtools"
-				it.Edits.Watermark.Placement = "br"
-				it.Edits.Watermark.Scale = 0.14
-				it.Edits.Watermark.Opacity = 0.45
-				it.Edits.Watermark.ColorHex = "#FFFFFF"
+				if it.Edits.Watermark.Text == "" {
+					it.Edits.Watermark.Text = "mtools"
+				}
+				if it.Edits.Watermark.Placement == "" {
+					it.Edits.Watermark.Placement = "br"
+				}
+				if it.Edits.Watermark.Scale <= 0 {
+					it.Edits.Watermark.Scale = 0.14
+				}
+				if it.Edits.Watermark.Opacity <= 0 {
+					it.Edits.Watermark.Opacity = 0.45
+				}
+				if it.Edits.Watermark.ColorHex == "" {
+					it.Edits.Watermark.ColorHex = "#FFFFFF"
+				}
 			}
 			return true, true, 15 * time.Millisecond
 		}
@@ -744,10 +807,31 @@ func (u *LiveUI) handleEditEventLocked(event pluginapi.UIEvent, session *plugina
 			if u.editEyedropper {
 				if hex, ok := u.sampleCachedColorAtLocked(pt); ok {
 					u.editColorHex = hex
+					u.editColorInput = ""
 					u.editColorErr = ""
 				}
 				u.editEyedropper = false
 				return true, true, -1
+			}
+			if u.editTool == "callout" {
+				num := u.editCalloutNext
+				if num <= 0 {
+					num = 1
+				}
+				u.editCalloutNext = num + 1
+				it.Edits.Push(imgproc.EditOp{
+					ID:    u.nextEditOpIDLocked(),
+					Kind:  imgproc.EditOpCallout,
+					Label: fmt.Sprintf("%s #%d", u.t("edit.tool_callout"), num),
+					Callout: &imgproc.CalloutOp{
+						Number:     num,
+						X:          pt.X,
+						Y:          pt.Y,
+						RadiusFrac: 0.028,
+						ColorHex:   u.editColorHex,
+					},
+				})
+				return true, true, 15 * time.Millisecond
 			}
 			if u.editTool == "clone" && (u.editClonePicking || u.editCloneSrc == nil) {
 				u.editCloneSrc = &pt
@@ -755,6 +839,10 @@ func (u *LiveUI) handleEditEventLocked(event pluginapi.UIEvent, session *plugina
 				return true, true, -1
 			}
 			if u.editTool == "fill" && u.editFillMode == "bucket" {
+				if _, err := imgproc.ParseHexColor(u.editColorHex); err != nil {
+					u.editColorErr = u.t("edit.invalid_hex")
+					return true, true, -1
+				}
 				it.Edits.Push(imgproc.EditOp{
 					ID:    u.nextEditOpIDLocked(),
 					Kind:  imgproc.EditOpFloodFill,
@@ -777,11 +865,15 @@ func (u *LiveUI) handleEditEventLocked(event pluginapi.UIEvent, session *plugina
 				return true, false, -1
 			}
 			minDim := max(min(cw, ch), 1.0)
-			diamFrac := clampFloat(float64(u.editBrushSize)/minDim, 0.004, 0.35)
+			zoom := max(u.previewZoom, 0.25)
+			diamFrac := clampFloat((float64(u.editBrushSize)/zoom)/minDim, 0.004, 0.35)
 			opacity := float64(u.editOpacity) / 100.0
 
 			switch u.editTool {
 			case "eraser":
+				if len(u.pendingMaskStrokes) >= 256 {
+					return true, false, -1
+				}
 				u.pendingMaskStrokes = append(u.pendingMaskStrokes, imgproc.MaskStroke{
 					Points:       pts,
 					DiameterFrac: diamFrac,
@@ -839,7 +931,10 @@ func (u *LiveUI) handleEditEventLocked(event pluginapi.UIEvent, session *plugina
 				}
 				if u.editRedactRegion == "brush" {
 					op.Strokes = []imgproc.MaskStroke{{Points: pts, DiameterFrac: diamFrac}}
-				} else if len(pts) >= 2 {
+				} else {
+					if len(pts) < 2 {
+						return true, false, -1
+					}
 					p0, p1 := pts[0], pts[len(pts)-1]
 					rc := imgproc.RectNorm{
 						X: min(p0.X, p1.X),
@@ -877,7 +972,7 @@ func (u *LiveUI) handleEditEventLocked(event pluginapi.UIEvent, session *plugina
 						Start:      p0,
 						End:        p1,
 						ColorHex:   u.editColorHex,
-						StrokeFrac: clampFloat(float64(u.editShapeStroke)/minDim, 0.002, 0.06),
+						StrokeFrac: clampFloat((float64(u.editShapeStroke)/zoom)/minDim, 0.002, 0.06),
 						Filled:     u.editShapeFilled,
 						Opacity:    opacity,
 					},
@@ -965,6 +1060,9 @@ func (u *LiveUI) runDownloadInpaintModel(ctx context.Context, preset imgproc.Inp
 		u.progressMsg = ""
 		if session != nil {
 			session.Logger().Info("inpaint model ready", "component", "inpaint", "preset", string(preset))
+		}
+		if len(u.items) > 0 {
+			u.schedulePreviewLocked(0, session)
 		}
 	}
 	u.mu.Unlock()

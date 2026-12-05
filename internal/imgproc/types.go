@@ -1,7 +1,10 @@
 package imgproc
 
 import (
+	"bytes"
 	"errors"
+	"math"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -15,6 +18,10 @@ const (
 	FormatPNG      ImageFormat = "png"
 	FormatJPG      ImageFormat = "jpg"
 	FormatSVG      ImageFormat = "svg"
+	FormatGIF      ImageFormat = "gif"
+	FormatBMP      ImageFormat = "bmp"
+	FormatTIFF     ImageFormat = "tiff"
+	FormatICO      ImageFormat = "ico"
 )
 
 type ResizeMode string
@@ -51,11 +58,15 @@ var (
 	ErrInvalidHexColor     = errors.New("invalid hex color")
 	ErrEmptyMask           = errors.New("object removal mask is empty")
 	ErrInvalidEditOp       = errors.New("invalid edit operation")
+	ErrUnknownAction       = errors.New("unknown action")
 )
 
 type EncodeOptions struct {
-	Quality     int
-	FastPreview bool
+	Quality         int
+	FastPreview     bool
+	Lossless        bool
+	SkipOpaqueCheck bool
+	ForTargetSearch bool
 }
 
 type CropRect struct {
@@ -70,14 +81,25 @@ func DefaultCropRect() CropRect {
 }
 
 func (c CropRect) Clamp() CropRect {
+	if math.IsNaN(c.X) || math.IsInf(c.X, 0) ||
+		math.IsNaN(c.Y) || math.IsInf(c.Y, 0) ||
+		math.IsNaN(c.W) || math.IsInf(c.W, 0) ||
+		math.IsNaN(c.H) || math.IsInf(c.H, 0) {
+		return DefaultCropRect()
+	}
 	if c.W <= 0 || c.H <= 0 {
 		return DefaultCropRect()
 	}
 	if c.X < 0 {
+		c.W += c.X
 		c.X = 0
 	}
 	if c.Y < 0 {
+		c.H += c.Y
 		c.Y = 0
+	}
+	if c.W <= 0 || c.H <= 0 {
+		return DefaultCropRect()
 	}
 	if c.X >= 1 {
 		c.X = 0
@@ -149,12 +171,15 @@ type BGRemoveSpec struct {
 	BgColorHex     string
 	BgGradHex2     string
 	BgGradAngle    int
-	BgImagePath    string
-	BgImageBlur    float64
-	ModelPath      string
-	RuntimePath    string
-	DataDir        string
-	SharedToolsDir string
+	BgImagePath        string
+	BgImageBlur        float64
+	ModelPath          string
+	RuntimePath        string
+	DataDir            string
+	SharedToolsDir     string
+	ModelPreset        string
+	DecontaminateEdges bool
+	EdgeShift          int // -4..4 px (erode/dilate)
 }
 
 type BatchSpec struct {
@@ -168,6 +193,7 @@ type BatchSpec struct {
 	Resize         ResizeSpec
 	BGRemove       BGRemoveSpec
 	EditAI         InpaintAISpec
+	ApplyEdits     bool
 	StripMetadata  bool
 	AutoOrient     bool
 	PreserveICC    bool
@@ -209,6 +235,14 @@ func ParseImageFormat(s string) (ImageFormat, error) {
 		return FormatJPG, nil
 	case "svg":
 		return FormatSVG, nil
+	case "gif":
+		return FormatGIF, nil
+	case "bmp":
+		return FormatBMP, nil
+	case "tif", "tiff":
+		return FormatTIFF, nil
+	case "ico":
+		return FormatICO, nil
 	default:
 		return "", ErrUnsupportedFormat
 	}
@@ -226,9 +260,83 @@ func DetectFormatFromExt(path string) ImageFormat {
 		return FormatJPG
 	case ".svg":
 		return FormatSVG
+	case ".gif":
+		return FormatGIF
+	case ".bmp":
+		return FormatBMP
+	case ".tif", ".tiff":
+		return FormatTIFF
+	case ".ico":
+		return FormatICO
 	default:
 		return ""
 	}
+}
+
+// DetectFormatFromBytes sniffs image container magic bytes from a file header.
+func DetectFormatFromBytes(head []byte) ImageFormat {
+	switch {
+	case len(head) >= 8 && bytes.Equal(head[:8], []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}):
+		return FormatPNG
+	case len(head) >= 3 && head[0] == 0xff && head[1] == 0xd8 && head[2] == 0xff:
+		return FormatJPG
+	case len(head) >= 12 && string(head[:4]) == "RIFF" && string(head[8:12]) == "WEBP":
+		return FormatWebP
+	case len(head) >= 12 && string(head[4:8]) == "ftyp" &&
+		(bytes.Contains(head[8:min(len(head), 32)], []byte("avif")) || bytes.Contains(head[8:min(len(head), 32)], []byte("avis"))):
+		return FormatAVIF
+	case len(head) >= 6 && (string(head[:6]) == "GIF87a" || string(head[:6]) == "GIF89a"):
+		return FormatGIF
+	case len(head) >= 2 && head[0] == 'B' && head[1] == 'M':
+		return FormatBMP
+	case len(head) >= 4 && ((head[0] == 'I' && head[1] == 'I' && head[2] == 42 && head[3] == 0) ||
+		(head[0] == 'M' && head[1] == 'M' && head[2] == 0 && head[3] == 42)):
+		return FormatTIFF
+	case len(head) >= 4 && head[0] == 0 && head[1] == 0 && head[2] == 1 && head[3] == 0:
+		return FormatICO
+	case isValidSVG(head):
+		return FormatSVG
+	default:
+		return ""
+	}
+}
+
+// DetectFormatFromFile sniffs magic bytes first and falls back to extension.
+func DetectFormatFromFile(path string) ImageFormat {
+	f, err := os.Open(path)
+	if err == nil {
+		defer f.Close()
+		var buf [4096]byte
+		n, _ := f.Read(buf[:])
+		if fmtByMagic := DetectFormatFromBytes(buf[:n]); fmtByMagic != "" {
+			return fmtByMagic
+		}
+	}
+	return DetectFormatFromExt(path)
+}
+
+func IsSupportedExt(path string) bool {
+	return DetectFormatFromExt(path) != ""
+}
+
+// ExpandHomePath expands a leading "~", "~/", or "~\" to the current user's home directory.
+func ExpandHomePath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if p == "~" {
+		if h, err := os.UserHomeDir(); err == nil && h != "" {
+			return h
+		}
+		return p
+	}
+	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if h, err := os.UserHomeDir(); err == nil && h != "" {
+			return filepath.Join(h, p[2:])
+		}
+	}
+	return p
 }
 
 func FormatExt(f ImageFormat) string {
@@ -243,6 +351,14 @@ func FormatExt(f ImageFormat) string {
 		return ".jpg"
 	case FormatSVG:
 		return ".svg"
+	case FormatGIF:
+		return ".gif"
+	case FormatBMP:
+		return ".bmp"
+	case FormatTIFF:
+		return ".tiff"
+	case FormatICO:
+		return ".ico"
 	default:
 		return ""
 	}

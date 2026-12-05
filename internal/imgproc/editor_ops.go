@@ -2,6 +2,7 @@ package imgproc
 
 import (
 	"context"
+	"fmt"
 	"image"
 	"image/color"
 	"math"
@@ -183,10 +184,19 @@ func ApplyEditStack(ctx context.Context, src image.Image, stack EditStack, aiSpe
 		return nil, err
 	}
 
-	// Immutable baseline after adjustments for BrushEraseRestore.
-	orig := imageToNRGBACopy(dst)
+	// Only allocate an immutable baseline copy if an active non-hidden BrushEraseRestore op exists.
+	var orig *image.NRGBA
+	for _, op := range stack.ActiveOps() {
+		if !op.Hidden && op.Kind == EditOpBrush && op.Brush != nil && op.Brush.Mode == BrushEraseRestore {
+			orig = imageToNRGBACopy(dst)
+			break
+		}
+	}
 
 	for _, op := range stack.ActiveOps() {
+		if op.Hidden {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -235,7 +245,9 @@ func ApplyEditStack(ctx context.Context, src image.Image, stack EditStack, aiSpe
 
 		case EditOpFloodFill:
 			if op.FloodFill != nil {
-				applyFloodFillOp(ctx, dst, *op.FloodFill)
+				if err := applyFloodFillOp(ctx, dst, *op.FloodFill); err != nil {
+					return nil, err
+				}
 			}
 
 		case EditOpBrush:
@@ -262,6 +274,10 @@ func ApplyEditStack(ctx context.Context, src image.Image, stack EditStack, aiSpe
 			if op.Text != nil {
 				RenderTextOp(dst, *op.Text)
 			}
+		case EditOpCallout:
+			if op.Callout != nil {
+				applyCalloutOp(dst, *op.Callout)
+			}
 		}
 	}
 
@@ -273,11 +289,11 @@ func ApplyEditStack(ctx context.Context, src image.Image, stack EditStack, aiSpe
 	return dst, nil
 }
 
-func applyFloodFillOp(ctx context.Context, dst *image.NRGBA, op FloodFillOp) {
+func applyFloodFillOp(ctx context.Context, dst *image.NRGBA, op FloodFillOp) error {
 	b := dst.Bounds()
 	w, h := b.Dx(), b.Dy()
 	if w <= 0 || h <= 0 {
-		return
+		return nil
 	}
 	sx := clampIntLocal(int(math.Round(op.Origin.X*float64(w))), 0, w-1)
 	sy := clampIntLocal(int(math.Round(op.Origin.Y*float64(h))), 0, h-1)
@@ -286,7 +302,7 @@ func applyFloodFillOp(ctx context.Context, dst *image.NRGBA, op FloodFillOp) {
 	if !op.Erase {
 		c, err := ParseHexColor(op.ColorHex)
 		if err != nil {
-			return
+			return nil
 		}
 		fillCol = c
 	}
@@ -348,7 +364,7 @@ func applyFloodFillOp(ctx context.Context, dst *image.NRGBA, op FloodFillOp) {
 	iters := 0
 	for len(stack) > 0 {
 		if iters&1023 == 0 && ctx.Err() != nil {
-			return
+			return ctx.Err()
 		}
 		iters++
 		sp := stack[len(stack)-1]
@@ -378,6 +394,32 @@ func applyFloodFillOp(ctx context.Context, dst *image.NRGBA, op FloodFillOp) {
 			}
 		}
 	}
+	return nil
+}
+
+func blendPixelNRGBA(dst *image.NRGBA, x, y int, col color.RGBA, cov float64) {
+	if cov <= 0 || dst == nil {
+		return
+	}
+	if cov > 1 {
+		cov = 1
+	}
+	b := dst.Bounds()
+	if x < 0 || y < 0 || x >= b.Dx() || y >= b.Dy() {
+		return
+	}
+	do := y*dst.Stride + x*4
+	sa := cov * (float64(col.A) / 255.0)
+	da := float64(dst.Pix[do+3]) / 255.0
+	outA := sa + da*(1-sa)
+	if outA <= 1e-6 {
+		dst.Pix[do], dst.Pix[do+1], dst.Pix[do+2], dst.Pix[do+3] = 0, 0, 0, 0
+		return
+	}
+	dst.Pix[do] = uint8(clampFloat255((float64(col.R)*sa + float64(dst.Pix[do])*da*(1-sa)) / outA))
+	dst.Pix[do+1] = uint8(clampFloat255((float64(col.G)*sa + float64(dst.Pix[do+1])*da*(1-sa)) / outA))
+	dst.Pix[do+2] = uint8(clampFloat255((float64(col.B)*sa + float64(dst.Pix[do+2])*da*(1-sa)) / outA))
+	dst.Pix[do+3] = uint8(clampFloat255(outA * 255.0))
 }
 
 func applyBrushOp(dst, orig *image.NRGBA, op BrushOp) {
@@ -457,7 +499,10 @@ func applyBrushOp(dst, orig *image.NRGBA, op BrushOp) {
 	for y := minY; y <= maxY; y++ {
 		cRow := y * w
 		dRow := y * dst.Stride
-		oRow := y * orig.Stride
+		oRow := 0
+		if orig != nil {
+			oRow = y * orig.Stride
+		}
 		for x := minX; x <= maxX; x++ {
 			cVal := float64(cov[cRow+x])
 			if cVal <= 0.001 {
@@ -469,11 +514,22 @@ func applyBrushOp(dst, orig *image.NRGBA, op BrushOp) {
 			case BrushEraseAlpha:
 				dst.Pix[do+3] = uint8(math.Round(float64(dst.Pix[do+3]) * (1.0 - a)))
 			case BrushEraseRestore:
+				if orig == nil {
+					continue
+				}
 				oo := oRow + x*4
-				dst.Pix[do] = uint8(math.Round(float64(dst.Pix[do])*(1-a) + float64(orig.Pix[oo])*a))
-				dst.Pix[do+1] = uint8(math.Round(float64(dst.Pix[do+1])*(1-a) + float64(orig.Pix[oo+1])*a))
-				dst.Pix[do+2] = uint8(math.Round(float64(dst.Pix[do+2])*(1-a) + float64(orig.Pix[oo+2])*a))
-				dst.Pix[do+3] = uint8(math.Round(float64(dst.Pix[do+3])*(1-a) + float64(orig.Pix[oo+3])*a))
+				// Premultiplied-alpha lerp so transparent pixels never cause dark fringes.
+				da := float64(dst.Pix[do+3]) / 255.0
+				oa := float64(orig.Pix[oo+3]) / 255.0
+				outA := da*(1-a) + oa*a
+				if outA > 1e-6 {
+					dst.Pix[do] = uint8(clampFloat255((float64(dst.Pix[do])*da*(1-a) + float64(orig.Pix[oo])*oa*a) / outA))
+					dst.Pix[do+1] = uint8(clampFloat255((float64(dst.Pix[do+1])*da*(1-a) + float64(orig.Pix[oo+1])*oa*a) / outA))
+					dst.Pix[do+2] = uint8(clampFloat255((float64(dst.Pix[do+2])*da*(1-a) + float64(orig.Pix[oo+2])*oa*a) / outA))
+					dst.Pix[do+3] = uint8(clampFloat255(outA * 255.0))
+				} else {
+					dst.Pix[do], dst.Pix[do+1], dst.Pix[do+2], dst.Pix[do+3] = 0, 0, 0, 0
+				}
 			case BrushHighlighter:
 				// Multiply-like highlight tinting over image pixels.
 				mr := float64(dst.Pix[do]) * float64(col.R) / 255.0
@@ -574,10 +630,17 @@ func applyCloneOp(dst *image.NRGBA, op CloneOp) {
 			sx := clampIntLocal(int(math.Round(float64(x)+offX)), 0, w-1)
 			do := dRow + x*4
 			so := sRow + sx*4
-			dst.Pix[do] = uint8(math.Round(float64(dst.Pix[do])*(1-a) + float64(snap.Pix[so])*a))
-			dst.Pix[do+1] = uint8(math.Round(float64(dst.Pix[do+1])*(1-a) + float64(snap.Pix[so+1])*a))
-			dst.Pix[do+2] = uint8(math.Round(float64(dst.Pix[do+2])*(1-a) + float64(snap.Pix[so+2])*a))
-			dst.Pix[do+3] = uint8(math.Round(float64(dst.Pix[do+3])*(1-a) + float64(snap.Pix[so+3])*a))
+			da := float64(dst.Pix[do+3]) / 255.0
+			sa := float64(snap.Pix[so+3]) / 255.0
+			outA := da*(1-a) + sa*a
+			if outA > 1e-6 {
+				dst.Pix[do] = uint8(clampFloat255((float64(dst.Pix[do])*da*(1-a) + float64(snap.Pix[so])*sa*a) / outA))
+				dst.Pix[do+1] = uint8(clampFloat255((float64(dst.Pix[do+1])*da*(1-a) + float64(snap.Pix[so+1])*sa*a) / outA))
+				dst.Pix[do+2] = uint8(clampFloat255((float64(dst.Pix[do+2])*da*(1-a) + float64(snap.Pix[so+2])*sa*a) / outA))
+				dst.Pix[do+3] = uint8(clampFloat255(outA * 255.0))
+			} else {
+				dst.Pix[do], dst.Pix[do+1], dst.Pix[do+2], dst.Pix[do+3] = 0, 0, 0, 0
+			}
 		}
 	}
 }
@@ -635,6 +698,7 @@ func applyRedactOp(dst *image.NRGBA, op RedactOp) {
 				dst.Pix[do] = blurred.Pix[bo]
 				dst.Pix[do+1] = blurred.Pix[bo+1]
 				dst.Pix[do+2] = blurred.Pix[bo+2]
+				dst.Pix[do+3] = blurred.Pix[bo+3]
 			}
 		}
 		return
@@ -649,7 +713,11 @@ func applyRedactOp(dst *image.NRGBA, op RedactOp) {
 			var sr, sg, sb, sa, cnt int
 			for y := by; y < byEnd; y++ {
 				row := y * dst.Stride
+				mRow := y * w
 				for x := bx; x < bxEnd; x++ {
+					if mask != nil && mask[mRow+x] <= 127 {
+						continue
+					}
 					o := row + x*4
 					sr += int(dst.Pix[o])
 					sg += int(dst.Pix[o+1])
@@ -828,4 +896,60 @@ func clampUnit(v float64) float64 {
 		return 1
 	}
 	return v
+}
+
+func applyCalloutOp(dst *image.NRGBA, op CalloutOp) {
+	b := dst.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return
+	}
+	col, err := ParseHexColor(op.ColorHex)
+	if err != nil {
+		col = color.RGBA{R: 122, G: 46, B: 46, A: 255}
+	}
+	rFrac := op.RadiusFrac
+	if rFrac <= 0 {
+		rFrac = 0.028
+	}
+	rad := max(10.0, min(rFrac*float64(min(w, h)), 96.0))
+	cx := clampUnit(op.X) * float64(w)
+	cy := clampUnit(op.Y) * float64(h)
+
+	bx0 := max(0, int(math.Floor(cx-rad-3)))
+	bx1 := min(w-1, int(math.Ceil(cx+rad+3)))
+	by0 := max(0, int(math.Floor(cy-rad-3)))
+	by1 := min(h-1, int(math.Ceil(cy+rad+3)))
+	borderCol := color.RGBA{R: 247, G: 249, B: 243, A: 255}
+	for y := by0; y <= by1; y++ {
+		for x := bx0; x <= bx1; x++ {
+			d := math.Hypot(float64(x)-cx, float64(y)-cy)
+			if d <= rad-2 {
+				blendPixelNRGBA(dst, x, y, col, 1.0)
+			} else if d <= rad+1.0 {
+				aa := clampUnit(rad + 1.0 - d)
+				blendPixelNRGBA(dst, x, y, borderCol, aa)
+			}
+		}
+	}
+
+	num := op.Number
+	if num <= 0 {
+		num = 1
+	}
+	txt := fmt.Sprintf("%d", num)
+	boxFrac := (rad * 2.0) / float64(min(w, h))
+	RenderTextOp(dst, TextOp{
+		Text: txt,
+		Rect: RectNorm{
+			X: clampUnit((cx - rad*0.75) / float64(w)),
+			Y: clampUnit((cy - rad*0.85) / float64(h)),
+			W: clampUnit((rad * 1.8) / float64(w)),
+			H: clampUnit((rad * 1.8) / float64(h)),
+		},
+		FontStyle:    FontBold,
+		FontSizeFrac: boxFrac * 0.55,
+		ColorHex:     "#F7F9F3",
+		Opacity:      1.0,
+	})
 }

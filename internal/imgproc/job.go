@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 
 	"github.com/seiortech/mtools-sdk/job"
+	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
 // ImageJob adapts BatchSpec to the mtools-sdk job.Job interface.
@@ -53,6 +54,10 @@ func (j ImageJob) Run(ctx context.Context, progress func(job.Progress)) (job.Res
 		}
 	}
 
+	if summary.Failed > 0 {
+		pluginapi.LoggerFromContext(ctx).Warn("batch finished with partial failures", "component", "job", "succeeded", summary.Succeeded, "failed", summary.Failed)
+	}
+
 	if summary.Succeeded == 0 && summary.Skipped == 0 && firstErr != nil {
 		return job.Result{}, firstErr
 	}
@@ -79,6 +84,9 @@ func (j ImageJob) Run(ctx context.Context, progress func(job.Progress)) (job.Res
 }
 
 func formatByteCount(b int64) string {
+	if b < 0 {
+		return "-" + formatByteCount(-b)
+	}
 	if b < 1024 {
 		return fmt.Sprintf("%d B", b)
 	}
@@ -86,5 +94,9 @@ func formatByteCount(b int64) string {
 	if kb < 1024 {
 		return fmt.Sprintf("%.1f KB", kb)
 	}
-	return fmt.Sprintf("%.2f MB", kb/1024)
+	mb := kb / 1024
+	if mb < 1024 {
+		return fmt.Sprintf("%.2f MB", mb)
+	}
+	return fmt.Sprintf("%.2f GB", mb/1024)
 }

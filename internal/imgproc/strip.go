@@ -13,10 +13,18 @@ import (
 )
 
 var (
-	pngMagic      = []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}
-	svgCommentRe  = regexp.MustCompile(`(?s)<!--.*?-->`)
-	svgMetadataRe = regexp.MustCompile(`(?is)<metadata\b[^>]*>.*?</metadata>`)
-	iccPrefix     = []byte("ICC_PROFILE\x00")
+	pngMagic        = []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}
+	svgCommentRe    = regexp.MustCompile(`(?s)<!--.*?-->`)
+	svgMetadataRe   = regexp.MustCompile(`(?is)<(?:[a-z0-9_-]+:)?metadata\b[^>]*>.*?</(?:[a-z0-9_-]+:)?metadata>|<metadata\b[^>]*/\s*>`)
+	svgRDFRe        = regexp.MustCompile(`(?is)<rdf:RDF\b[^>]*>.*?</rdf:RDF>`)
+	svgSodipodiRe   = regexp.MustCompile(`(?is)<sodipodi:namedview\b[^>]*>.*?</sodipodi:namedview>|<sodipodi:namedview\b[^>]*/\s*>`)
+	svgTitleDescRe  = regexp.MustCompile(`(?is)<(?:title|desc)\b[^>]*>.*?</(?:title|desc)>`)
+	svgInkscapePath = regexp.MustCompile(`(?i)\s+inkscape:export-filename\s*=\s*(?:"[^"]*"|'[^']*')`)
+	svgCDataRe      = regexp.MustCompile(`(?s)<!\[CDATA\[.*?\]\]>`)
+	iccPrefix       = []byte("ICC_PROFILE\x00")
+	adobePrefix     = []byte("Adobe")
+	jfifPrefix      = []byte("JFIF\x00")
+	jfxxPrefix      = []byte("JFXX\x00")
 )
 
 // StripMetadataLossless removes EXIF, XMP, IPTC, comments, and (optionally) ICC
@@ -30,12 +38,50 @@ func StripMetadataLossless(src []byte, format ImageFormat, preserveICC bool) ([]
 	case FormatWebP:
 		return stripWebP(src, preserveICC)
 	case FormatSVG:
-		out := svgMetadataRe.ReplaceAll(src, nil)
-		out = svgCommentRe.ReplaceAll(out, nil)
-		return out, nil
+		if !isValidSVG(src) {
+			return nil, errors.New("not a valid SVG document")
+		}
+		return stripSVG(src), nil
 	default:
 		return nil, ErrUnsupportedFormat
 	}
+}
+
+func stripSVG(src []byte) []byte {
+	// Protect CDATA blocks from regex stripping.
+	var cdatas [][]byte
+	masked := svgCDataRe.ReplaceAllFunc(src, func(b []byte) []byte {
+		idx := len(cdatas)
+		cp := make([]byte, len(b))
+		copy(cp, b)
+		cdatas = append(cdatas, cp)
+		return []byte("\x00MTOOLS_CDATA_" + string(rune('A'+idx%26)) + "_" + itoaSimple(idx) + "\x00")
+	})
+	out := svgMetadataRe.ReplaceAll(masked, nil)
+	out = svgRDFRe.ReplaceAll(out, nil)
+	out = svgSodipodiRe.ReplaceAll(out, nil)
+	out = svgTitleDescRe.ReplaceAll(out, nil)
+	out = svgInkscapePath.ReplaceAll(out, nil)
+	out = svgCommentRe.ReplaceAll(out, nil)
+	for i, b := range cdatas {
+		tok := []byte("\x00MTOOLS_CDATA_" + string(rune('A'+i%26)) + "_" + itoaSimple(i) + "\x00")
+		out = bytes.Replace(out, tok, b, 1)
+	}
+	return out
+}
+
+func itoaSimple(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
 }
 
 func stripJPEG(src []byte, preserveICC bool) ([]byte, error) {
@@ -47,6 +93,8 @@ func stripJPEG(src []byte, preserveICC bool) ([]byte, error) {
 	out.Write([]byte{0xff, 0xd8})
 
 	i := 2
+	sawSOS := false
+	sawEOI := false
 	for i < len(src) {
 		if src[i] != 0xff {
 			return nil, errors.New("corrupt JPEG marker")
@@ -66,9 +114,10 @@ func stripJPEG(src []byte, preserveICC bool) ([]byte, error) {
 			out.WriteByte(marker)
 			continue
 		}
-		// EOI
+		// EOI: stop here so post-EOI trailers (Motion Photos / XMP / thumbnails) are stripped.
 		if marker == 0xd9 {
 			out.Write([]byte{0xff, 0xd9})
+			sawEOI = true
 			break
 		}
 		if i+2 > len(src) {
@@ -79,16 +128,59 @@ func stripJPEG(src []byte, preserveICC bool) ([]byte, error) {
 			return nil, errors.New("invalid JPEG segment length")
 		}
 
-		// SOS: copy header and all remaining entropy-coded scan data until EOI.
+		// SOS: copy scan header and entropy-coded scan data, then resume marker scanning
+		// so progressive multi-scan JPEGs strip inter-scan APPn/COM and post-EOI trailers.
 		if marker == 0xda {
+			sawSOS = true
 			out.WriteByte(0xff)
 			out.WriteByte(marker)
-			out.Write(src[i:])
-			break
+			out.Write(src[i : i+segLen])
+			i += segLen
+			scanStart := i
+			for i < len(src) {
+				if src[i] != 0xff {
+					i++
+					continue
+				}
+				if i+1 >= len(src) {
+					i++
+					break
+				}
+				next := src[i+1]
+				if next == 0x00 || (next >= 0xd0 && next <= 0xd7) {
+					i += 2
+					continue
+				}
+				if next == 0xff {
+					i++
+					continue
+				}
+				break
+			}
+			out.Write(src[scanStart:i])
+			continue
 		}
 
 		drop := false
 		switch {
+		case marker == 0xe0: // APP0: drop JFXX thumbnails; strip JFIF embedded thumbnails if present
+			payload := src[i+2 : i+segLen]
+			if bytes.HasPrefix(payload, jfxxPrefix) {
+				drop = true
+			} else if bytes.HasPrefix(payload, jfifPrefix) && len(payload) > 14 {
+				// JFIF\0 (5) + ver (2) + units (1) + xdens (2) + ydens (2) + xthumb (1) + ythumb (1) = 14
+				if payload[12] != 0 || payload[13] != 0 {
+					var jfifHdr [16]byte
+					binary.BigEndian.PutUint16(jfifHdr[0:2], 16)
+					copy(jfifHdr[2:14], payload[:12])
+					jfifHdr[14] = 0
+					jfifHdr[15] = 0
+					out.WriteByte(0xff)
+					out.WriteByte(0xe0)
+					out.Write(jfifHdr[:])
+					drop = true
+				}
+			}
 		case marker == 0xe1: // APP1: EXIF / XMP
 			drop = true
 		case marker == 0xe2: // APP2: keep only ICC_PROFILE\0 when preserveICC is true (strip MPF/FlashPix)
@@ -96,7 +188,12 @@ func stripJPEG(src []byte, preserveICC bool) ([]byte, error) {
 			if !preserveICC || !bytes.HasPrefix(payload, iccPrefix) {
 				drop = true
 			}
-		case marker >= 0xe3 && marker <= 0xef: // APP3..APP15 (IPTC, Adobe, etc.)
+		case marker == 0xee: // APP14: preserve Adobe ColorTransform (needed for CMYK/YCCK/RGB JPEGs)
+			payload := src[i+2 : i+segLen]
+			if !bytes.HasPrefix(payload, adobePrefix) {
+				drop = true
+			}
+		case marker >= 0xe3 && marker <= 0xef: // APP3..APP15 (IPTC, etc.)
 			drop = true
 		case marker == 0xfe: // COM: comment
 			drop = true
@@ -108,6 +205,9 @@ func stripJPEG(src []byte, preserveICC bool) ([]byte, error) {
 			out.Write(src[i : i+segLen])
 		}
 		i += segLen
+	}
+	if !sawSOS || !sawEOI {
+		return nil, errors.New("truncated JPEG stream (missing SOS/EOI)")
 	}
 	return out.Bytes(), nil
 }
@@ -121,6 +221,7 @@ func stripPNG(src []byte, preserveICC bool) ([]byte, error) {
 	out.Write(pngMagic)
 
 	i := len(pngMagic)
+	sawIEND := false
 	for i+12 <= len(src) {
 		chunkLen := uint64(binary.BigEndian.Uint32(src[i : i+4]))
 		chunkType := string(src[i+4 : i+8])
@@ -130,7 +231,7 @@ func stripPNG(src []byte, preserveICC bool) ([]byte, error) {
 		total := 12 + int(chunkLen)
 		drop := false
 		switch chunkType {
-		case "eXIf", "tEXt", "iTXt", "zTXt", "tIME":
+		case "eXIf", "tEXt", "iTXt", "zTXt", "tIME", "dSIG", "prVW":
 			drop = true
 		case "iCCP":
 			if !preserveICC {
@@ -142,8 +243,12 @@ func stripPNG(src []byte, preserveICC bool) ([]byte, error) {
 		}
 		i += total
 		if chunkType == "IEND" {
+			sawIEND = true
 			break
 		}
+	}
+	if !sawIEND {
+		return nil, errors.New("truncated PNG stream (missing IEND)")
 	}
 	return out.Bytes(), nil
 }
@@ -158,14 +263,22 @@ func stripWebP(src []byte, preserveICC bool) ([]byte, error) {
 
 	var vp8xBuf [64]byte
 	i := 12
+	chunksWritten := 0
 	for i+8 <= len(src) {
 		fourCC := string(src[i : i+4])
 		chunkSize := uint64(binary.LittleEndian.Uint32(src[i+4 : i+8]))
+		avail := uint64(len(src) - i - 8)
 		padded := chunkSize + (chunkSize & 1)
-		if padded > uint64(len(src)-i-8) {
-			return nil, errors.New("corrupt WebP chunk")
+		readSize := padded
+		if padded > avail {
+			// Accept odd-length final chunk missing trailing pad byte at EOF.
+			if chunkSize <= avail {
+				readSize = chunkSize
+			} else {
+				return nil, errors.New("corrupt WebP chunk")
+			}
 		}
-		total := 8 + int(padded)
+		total := 8 + int(readSize)
 		drop := false
 		switch fourCC {
 		case "EXIF", "XMP ":
@@ -176,6 +289,7 @@ func stripWebP(src []byte, preserveICC bool) ([]byte, error) {
 			}
 		}
 		if !drop {
+			chunksWritten++
 			if fourCC == "VP8X" && chunkSize >= 10 && total <= len(vp8xBuf) {
 				copy(vp8xBuf[:total], src[i:i+total])
 				// Clear EXIF (0x08) and XMP (0x04) flags; clear ICC (0x20) unless preserved.
@@ -187,8 +301,14 @@ func stripWebP(src []byte, preserveICC bool) ([]byte, error) {
 			} else {
 				out.Write(src[i : i+total])
 			}
+			if readSize < padded {
+				out.WriteByte(0)
+			}
 		}
 		i += total
+	}
+	if chunksWritten == 0 {
+		return nil, errors.New("empty WebP RIFF stream")
 	}
 
 	b := out.Bytes()

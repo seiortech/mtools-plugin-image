@@ -340,3 +340,75 @@ func TestComputeOutputDimensionsParity(t *testing.T) {
 		t.Fatalf("crop+percent = %dx%d, want 250x125", w2, h2)
 	}
 }
+
+func TestFormatsSniffingCropNaNAndBatchCompose(t *testing.T) {
+	// 1. Format encode/decode + magic-byte sniffing for GIF, BMP, TIFF, ICO
+	src := image.NewNRGBA(image.Rect(0, 0, 16, 16))
+	for y := 0; y < 16; y++ {
+		for x := 0; x < 16; x++ {
+			src.SetNRGBA(x, y, color.NRGBA{R: 50, G: 120, B: 80, A: 255})
+		}
+	}
+	for _, tc := range []struct {
+		fmt ImageFormat
+		ext string
+	}{
+		{FormatGIF, ".gif"},
+		{FormatBMP, ".bmp"},
+		{FormatTIFF, ".tiff"},
+		{FormatICO, ".ico"},
+	} {
+		var buf bytes.Buffer
+		if err := EncodeImageWithOptions(&buf, src, tc.fmt, EncodeOptions{Quality: 85}); err != nil {
+			t.Fatalf("EncodeImage %s: %v", tc.fmt, err)
+		}
+		if got := DetectFormatFromBytes(buf.Bytes()); got != tc.fmt {
+			t.Fatalf("DetectFormatFromBytes(%s) = %s", tc.fmt, got)
+		}
+		p := filepath.Join(t.TempDir(), "file.bin")
+		if err := os.WriteFile(p, buf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		dec, dfmt, err := DecodeImage(p, 0, 0)
+		if err != nil || dfmt != tc.fmt || dec.Bounds().Dx() != 16 {
+			t.Fatalf("DecodeImage %s: fmt=%s err=%v", tc.fmt, dfmt, err)
+		}
+	}
+
+	// 2. CropRect.Clamp() with negative origin and thin-banner target size
+	cr := CropRect{X: -0.2, Y: -0.1, W: 0.5, H: 0.5}.Clamp()
+	if cr.X != 0 || cr.Y != 0 {
+		t.Fatalf("expected clamped origin (0,0), got %+v", cr)
+	}
+	banner := image.NewNRGBA(image.Rect(0, 0, 1200, 16))
+	if res, err := EncodeWithinTargetBytes(context.Background(), banner, FormatJPG, 85, 2048, true); err != nil || len(res) == 0 {
+		t.Fatalf("EncodeWithinTargetBytes thin banner: len=%d err=%v", len(res), err)
+	}
+
+	// 3. ProcessBatch ApplyEdits composition + failed item excluded from TotalInputBytes
+	dir := t.TempDir()
+	p := createTestPNG(t, dir, "editme.png", 32, 32)
+	it, err := ProbeFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	it.Edits.Adjust.Brightness = 20
+	missing := ImageItem{Path: filepath.Join(dir, "missing.png"), SizeBytes: 999999, Format: FormatPNG}
+	sum, err := ProcessBatch(context.Background(), BatchSpec{
+		Mode:         "compress",
+		Items:        []ImageItem{it, missing},
+		TargetFormat: FormatPNG,
+		Quality:      85,
+		ApplyEdits:   true,
+		OutDir:       filepath.Join(dir, "out"),
+	}, nil)
+	if err != nil {
+		t.Fatalf("ProcessBatch: %v", err)
+	}
+	if sum.Succeeded != 1 || sum.Failed != 1 {
+		t.Fatalf("expected 1 succeeded, 1 failed, got %+v", sum)
+	}
+	if sum.TotalInputBytes >= 999999 {
+		t.Fatalf("expected failed item bytes excluded from TotalInputBytes, got %d", sum.TotalInputBytes)
+	}
+}
