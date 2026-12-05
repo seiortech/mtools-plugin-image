@@ -130,17 +130,11 @@ func TestInpaintTeleaAndPatchMatchPreserveUnmasked(t *testing.T) {
 }
 
 func makePbValueInfo(name string, elemType int32, dims []int64) []byte {
-	var shape []byte
-	for _, d := range dims {
-		dimMsg := pbVarintField(1, uint64(d))
-		shape = append(shape, pbBytesField(1, dimMsg)...)
+	pbDims := make([]pbDim, len(dims))
+	for i, d := range dims {
+		pbDims[i] = pbDim{val: d}
 	}
-	tensorType := append(pbVarintField(1, uint64(elemType)), pbBytesField(2, shape)...)
-	typeProto := pbBytesField(1, tensorType)
-	var out []byte
-	out = append(out, pbBytesField(1, []byte(name))...)
-	out = append(out, pbBytesField(2, typeProto)...)
-	return out
+	return pbValueInfo(name, elemType, pbDims)
 }
 
 func makePbModel(inputs, outputs [][]byte) []byte {
@@ -151,7 +145,7 @@ func makePbModel(inputs, outputs [][]byte) []byte {
 	for _, out := range outputs {
 		graph = append(graph, pbBytesField(12, out)...)
 	}
-	return pbBytesField(7, graph)
+	return pbModel(graph)
 }
 
 func TestInspectONNXInpaintIO(t *testing.T) {
@@ -190,18 +184,68 @@ func TestInspectONNXInpaintIO(t *testing.T) {
 		t.Fatalf("expected packed 4ch NCHW, got %v", spec2.Schema)
 	}
 
-	// 3. Reject uint8 model (elemType = 2)
-	uint8Path := filepath.Join(dir, "uint8.onnx")
+	// 3. Accept dual-NCHW uint8 model (MI-GAN, elemType = 2), including dynamic symbolic dims
+	uint8Path := filepath.Join(dir, "uint8_migan.onnx")
 	uint8Bytes := makePbModel(
 		[][]byte{
-			makePbValueInfo("image", 2, []int64{1, 3, 512, 512}),
-			makePbValueInfo("mask", 2, []int64{1, 1, 512, 512}),
+			makePbValueInfo("image", onnxElemTypeUint8, []int64{1, 3, 512, 512}),
+			makePbValueInfo("mask", onnxElemTypeUint8, []int64{1, 1, 512, 512}),
 		},
-		[][]byte{makePbValueInfo("output", 2, []int64{1, 3, 512, 512})},
+		[][]byte{makePbValueInfo("result", onnxElemTypeUint8, []int64{1, 3, 512, 512})},
 	)
 	_ = os.WriteFile(uint8Path, uint8Bytes, 0o644)
-	if _, err := inspectONNXInpaintIO(uint8Path); !errors.Is(err, ErrInvalidAIModel) {
-		t.Fatalf("expected ErrInvalidAIModel for uint8 model, got %v", err)
+	spec3, err := inspectONNXInpaintIO(uint8Path)
+	if err != nil {
+		t.Fatalf("expected valid uint8 dual-NCHW MI-GAN ONNX, got %v", err)
+	}
+	if spec3.Schema != inpaintSchemaDualNCHW ||
+		spec3.ImageElemType != onnxElemTypeUint8 ||
+		spec3.MaskElemType != onnxElemTypeUint8 ||
+		spec3.OutputElemType != onnxElemTypeUint8 ||
+		spec3.InputW != 512 || spec3.InputH != 512 {
+		t.Fatalf("unexpected uint8 spec: %+v", spec3)
+	}
+
+	// Dynamic symbolic H/W uint8 MI-GAN (as exported by andraniksargsyan/migan)
+	dynUint8Path := filepath.Join(dir, "uint8_migan_dyn.onnx")
+	dynUint8Bytes := pbModel(func() []byte {
+		var g []byte
+		g = append(g, pbBytesField(11, pbValueInfo("image", onnxElemTypeUint8, []pbDim{{val: 1}, {val: 3}, {param: "H"}, {param: "W"}}))...)
+		g = append(g, pbBytesField(11, pbValueInfo("mask", onnxElemTypeUint8, []pbDim{{val: 1}, {val: 1}, {param: "H"}, {param: "W"}}))...)
+		g = append(g, pbBytesField(12, pbValueInfo("result", onnxElemTypeUint8, []pbDim{{val: 1}, {val: 3}, {param: "H"}, {param: "W"}}))...)
+		return g
+	}())
+	_ = os.WriteFile(dynUint8Path, dynUint8Bytes, 0o644)
+	specDyn, err := inspectONNXInpaintIO(dynUint8Path)
+	if err != nil {
+		t.Fatalf("expected valid dynamic uint8 MI-GAN ONNX, got %v", err)
+	}
+	if specDyn.InputW != 512 || specDyn.InputH != 512 || !specDyn.needsUint8Adapter() {
+		t.Fatalf("unexpected dynamic uint8 spec: %+v", specDyn)
+	}
+
+	// 4. Reject FP16 dual-NCHW (elemType = 10) and uint8 packed 4-ch
+	fp16Path := filepath.Join(dir, "fp16.onnx")
+	fp16Bytes := makePbModel(
+		[][]byte{
+			makePbValueInfo("image", 10, []int64{1, 3, 512, 512}),
+			makePbValueInfo("mask", 10, []int64{1, 1, 512, 512}),
+		},
+		[][]byte{makePbValueInfo("output", 10, []int64{1, 3, 512, 512})},
+	)
+	_ = os.WriteFile(fp16Path, fp16Bytes, 0o644)
+	if _, err := inspectONNXInpaintIO(fp16Path); !errors.Is(err, ErrInvalidAIModel) {
+		t.Fatalf("expected ErrInvalidAIModel for fp16 model, got %v", err)
+	}
+
+	uint8PackedPath := filepath.Join(dir, "uint8_packed.onnx")
+	uint8PackedBytes := makePbModel(
+		[][]byte{makePbValueInfo("input", onnxElemTypeUint8, []int64{1, 4, 512, 512})},
+		[][]byte{makePbValueInfo("output", onnxElemTypeUint8, []int64{1, 3, 512, 512})},
+	)
+	_ = os.WriteFile(uint8PackedPath, uint8PackedBytes, 0o644)
+	if _, err := inspectONNXInpaintIO(uint8PackedPath); !errors.Is(err, ErrInvalidAIModel) {
+		t.Fatalf("expected ErrInvalidAIModel for uint8 packed 4-ch model, got %v", err)
 	}
 }
 
@@ -281,5 +325,211 @@ func TestDecodeInpaintOutputHeuristics(t *testing.T) {
 	cs := outSigned.NRGBAAt(0, 0)
 	if cs.R != 0 || cs.G < 120 || cs.B != 255 {
 		t.Fatalf("expected [-1..1] mapped to (0,128,255), got %+v", cs)
+	}
+}
+
+func makePbNode(name, opType string, inputs, outputs []string) []byte {
+	var node []byte
+	for _, in := range inputs {
+		node = append(node, pbBytesField(1, []byte(in))...)
+	}
+	for _, out := range outputs {
+		node = append(node, pbBytesField(2, []byte(out))...)
+	}
+	if name != "" {
+		node = append(node, pbBytesField(3, []byte(name))...)
+	}
+	node = append(node, pbBytesField(4, []byte(opType))...)
+	return node
+}
+
+func makePbModelOpset(graph []byte, opsetVersion uint64) []byte {
+	var m []byte
+	m = append(m, pbVarintField(1, 7)...) // ir_version = 7
+	m = append(m, pbBytesField(7, graph)...)
+	opset := pbVarintField(2, opsetVersion) // OperatorSetIdProto.version
+	m = append(m, pbBytesField(8, opset)...)
+	return m
+}
+
+func TestWrapONNXInpaintUint8ToFloat32(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "migan.onnx")
+	dstPath := filepath.Join(dir, "migan_wrapped.onnx")
+
+	var graph []byte
+	graph = append(graph, pbBytesField(1, makePbNode("id0", "Identity", []string{"image"}, []string{"result"}))...)
+	graph = append(graph, pbBytesField(5, pbInitializer("weight0", 4096))...)
+	graph = append(graph, pbBytesField(11, pbValueInfo("image", onnxElemTypeUint8, []pbDim{{val: 1}, {val: 3}, {param: "H"}, {param: "W"}}))...)
+	graph = append(graph, pbBytesField(11, pbValueInfo("mask", onnxElemTypeUint8, []pbDim{{val: 1}, {val: 1}, {param: "H"}, {param: "W"}}))...)
+	graph = append(graph, pbBytesField(12, pbValueInfo("result", onnxElemTypeUint8, []pbDim{{val: 1}, {val: 3}, {param: "H"}, {param: "W"}}))...)
+
+	if err := os.WriteFile(srcPath, makePbModelOpset(graph, 13), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	origSpec, err := inspectONNXInpaintIO(srcPath)
+	if err != nil {
+		t.Fatalf("inspectONNXInpaintIO(src): %v", err)
+	}
+
+	wrappedSpec, err := wrapONNXInpaintUint8ToFloat32(srcPath, dstPath, origSpec)
+	if err != nil {
+		t.Fatalf("wrapONNXInpaintUint8ToFloat32: %v", err)
+	}
+	if wrappedSpec.ImageInputName == "image" || wrappedSpec.MaskInputName == "mask" || wrappedSpec.OutputName == "result" {
+		t.Fatalf("expected synthetic float32 I/O names, got %+v", wrappedSpec)
+	}
+
+	reInspected, err := inspectONNXInpaintIO(dstPath)
+	if err != nil {
+		t.Fatalf("inspectONNXInpaintIO(dst): %v", err)
+	}
+	if reInspected.ImageElemType != onnxElemTypeFloat ||
+		reInspected.MaskElemType != onnxElemTypeFloat ||
+		reInspected.OutputElemType != onnxElemTypeFloat ||
+		reInspected.InputW != 512 || reInspected.InputH != 512 {
+		t.Fatalf("unexpected wrapped spec: %+v", reInspected)
+	}
+}
+
+func TestFillAndDecodeInpaintUint8Contract(t *testing.T) {
+	img := image.NewNRGBA(image.Rect(0, 0, 2, 2))
+	img.SetNRGBA(0, 0, color.NRGBA{R: 200, G: 100, B: 50, A: 255})
+	img.SetNRGBA(1, 0, color.NRGBA{R: 10, G: 20, B: 30, A: 255})
+	mask := []uint8{255, 0, 0, 255} // pixel 0 masked, pixel 1 unmasked
+
+	// 1. uint8 MI-GAN: RGB in [0..255], mask 0=fill / 255=keep
+	u8Spec := onnxInpaintIOSpec{
+		Schema:         inpaintSchemaDualNCHW,
+		ImageElemType:  onnxElemTypeUint8,
+		MaskElemType:   onnxElemTypeUint8,
+		OutputElemType: onnxElemTypeUint8,
+		InputW:         2,
+		InputH:         2,
+		OutputW:        2,
+		OutputH:        2,
+	}
+	inImg := make([]float32, 3*4)
+	inMask := make([]float32, 4)
+	fillInpaintInputs(img, mask, u8Spec, inImg, inMask)
+	if inImg[0] != 200 || inImg[4] != 100 || inImg[8] != 50 {
+		t.Fatalf("expected raw [0..255] RGB for uint8 model, got (%v,%v,%v)", inImg[0], inImg[4], inImg[8])
+	}
+	if inMask[0] != 0 || inMask[1] != 255 {
+		t.Fatalf("expected MI-GAN mask polarity (0=fill, 255=keep), got (%v,%v)", inMask[0], inMask[1])
+	}
+
+	// Dark [0..1] float32 output from Cast(uint8->float32) must NOT be scaled by 255.
+	darkOut := decodeInpaintOutput([]float32{1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1}, u8Spec)
+	if c := darkOut.NRGBAAt(0, 0); c.R != 1 || c.G != 0 || c.B != 1 {
+		t.Fatalf("expected dark uint8 output (1,0,1), got %+v", c)
+	}
+
+	// 2. float32 LaMa: RGB in [0..1], mask 1=fill / 0=keep
+	f32Spec := onnxInpaintIOSpec{
+		Schema:         inpaintSchemaDualNCHW,
+		ImageElemType:  onnxElemTypeFloat,
+		MaskElemType:   onnxElemTypeFloat,
+		OutputElemType: onnxElemTypeFloat,
+		InputW:         2,
+		InputH:         2,
+	}
+	fillInpaintInputs(img, mask, f32Spec, inImg, inMask)
+	if inImg[0] > 1.0 || inMask[0] != 1.0 || inMask[1] != 0.0 {
+		t.Fatalf("unexpected float32 LaMa inputs: r=%v mask=(%v,%v)", inImg[0], inMask[0], inMask[1])
+	}
+}
+
+func TestFetchInpaintModelMIGANUint8(t *testing.T) {
+	miganModel := makePbModel(
+		[][]byte{
+			makePbValueInfo("image", onnxElemTypeUint8, []int64{1, 3, 512, 512}),
+			makePbValueInfo("mask", onnxElemTypeUint8, []int64{1, 1, 512, 512}),
+		},
+		[][]byte{makePbValueInfo("result", onnxElemTypeUint8, []int64{1, 3, 512, 512})},
+	)
+	client := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: int64(len(miganModel)),
+				Body:          io.NopCloser(bytes.NewReader(miganModel)),
+			}, nil
+		}),
+	}
+	dir := t.TempDir()
+	outPath, err := FetchInpaintModel(context.Background(), dir, InpaintPresetMIGAN, ModelFetcherConfig{
+		ModelURL:   "https://example.test/migan.onnx",
+		HTTPClient: client,
+	}, nil)
+	if err != nil {
+		t.Fatalf("expected FetchInpaintModel(MIGAN uint8) to succeed, got %v", err)
+	}
+	if filepath.Base(outPath) != "migan.onnx" {
+		t.Fatalf("unexpected filename: %s", outPath)
+	}
+}
+
+func TestInpaintAIUint8AdapterWithLocalORT(t *testing.T) {
+	_, rtPath := ResolveInpaintModelComponentsIn("", "", "", "")
+	if rtPath == "" {
+		if appData := os.Getenv("APPDATA"); appData != "" {
+			for _, cand := range []string{
+				filepath.Join(appData, "mtools", "tools", "models", "onnxruntime.dll"),
+				filepath.Join(appData, "mtools", "tools", "onnxruntime.dll"),
+			} {
+				if isRegularNonEmptyFile(cand) {
+					rtPath = cand
+					break
+				}
+			}
+		}
+	}
+	if rtPath == "" {
+		t.Skip("local onnxruntime library not installed")
+	}
+
+	defer CloseAISession()
+
+	dir := t.TempDir()
+	modelPath := filepath.Join(dir, "migan_min.onnx")
+	var graph []byte
+	graph = append(graph, pbBytesField(1, makePbNode("and_mask", "BitwiseAnd", []string{"image", "mask"}, []string{"result"}))...)
+	graph = append(graph, pbBytesField(2, []byte("migan_and_test"))...)
+	graph = append(graph, pbBytesField(11, makePbValueInfo("image", onnxElemTypeUint8, []int64{1, 3, 16, 16}))...)
+	graph = append(graph, pbBytesField(11, makePbValueInfo("mask", onnxElemTypeUint8, []int64{1, 1, 16, 16}))...)
+	graph = append(graph, pbBytesField(12, makePbValueInfo("result", onnxElemTypeUint8, []int64{1, 3, 16, 16}))...)
+	if err := os.WriteFile(modelPath, makePbModelOpset(graph, 18), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	src := makeInpaintTestImage(32, 32)
+	mask := make([]uint8, 32*32)
+	for y := 12; y < 20; y++ {
+		for x := 12; x < 20; x++ {
+			mask[y*32+x] = 255
+		}
+	}
+
+	out, err := InpaintAI(context.Background(), src, mask, InpaintAISpec{
+		ModelPath:   modelPath,
+		RuntimePath: rtPath,
+	})
+	if err != nil {
+		t.Fatalf("InpaintAI(uint8 adapter): %v", err)
+	}
+
+	// Unmasked corner must stay bit-exact; masked center becomes dark (Min(image, 0) == 0).
+	if got, want := out.NRGBAAt(2, 2), src.NRGBAAt(2, 2); got != want {
+		t.Fatalf("unmasked pixel modified: got %+v want %+v", got, want)
+	}
+	if c := out.NRGBAAt(16, 16); c.R > 20 || c.G > 20 || c.B > 20 {
+		t.Fatalf("expected masked center to reflect uint8 Min(image,0)=0, got %+v", c)
+	}
+
+	CloseAISession()
+	leftover, _ := filepath.Glob(filepath.Join(os.TempDir(), "mtools-inpaint-f32-*.onnx"))
+	if len(leftover) > 0 {
+		t.Fatalf("expected temp adapted ONNX files cleaned up, found %v", leftover)
 	}
 }

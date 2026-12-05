@@ -729,7 +729,7 @@ func downloadNamedModelFromURL(
 }
 
 // FetchInpaintModel downloads an ONNX inpainting model (lama_fp32.onnx or migan.onnx)
-// and validates its float32 I/O schema before atomic commit.
+// and validates its float32 or uint8 I/O schema before atomic commit.
 func FetchInpaintModel(
 	ctx context.Context,
 	targetDir string,

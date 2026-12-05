@@ -19,20 +19,21 @@ var (
 )
 
 type inpaintCachedSession struct {
-	modelPath   string
-	modelSize   int64
-	modelMod    int64
-	runtimePath string
-	runtimeSize int64
-	runtimeMod  int64
-	ioSpec      onnxInpaintIOSpec
-	inImgData   []float32
-	inMaskData  []float32
-	outData     []float32
-	inImgTensor *ort.Tensor[float32]
-	inMaskTens  *ort.Tensor[float32]
-	outTensor   *ort.Tensor[float32]
-	sess        *ort.AdvancedSession
+	modelPath        string
+	adaptedModelPath string
+	modelSize        int64
+	modelMod         int64
+	runtimePath      string
+	runtimeSize      int64
+	runtimeMod       int64
+	ioSpec           onnxInpaintIOSpec
+	inImgData        []float32
+	inMaskData       []float32
+	outData          []float32
+	inImgTensor      *ort.Tensor[float32]
+	inMaskTens       *ort.Tensor[float32]
+	outTensor        *ort.Tensor[float32]
+	sess             *ort.AdvancedSession
 }
 
 func (c *inpaintCachedSession) destroy() {
@@ -54,6 +55,10 @@ func (c *inpaintCachedSession) destroy() {
 	if c.outTensor != nil {
 		_ = c.outTensor.Destroy()
 		c.outTensor = nil
+	}
+	if c.adaptedModelPath != "" {
+		_ = os.Remove(c.adaptedModelPath)
+		c.adaptedModelPath = ""
 	}
 }
 
@@ -103,6 +108,25 @@ func getOrOpenInpaintSessionLocked(
 		inpaintCache = nil
 	}
 
+	sessionModelPath := modelPath
+	sessionSpec := ioSpec
+	var adaptedPath string
+	if ioSpec.needsUint8Adapter() {
+		tmp, err := os.CreateTemp("", "mtools-inpaint-f32-*.onnx")
+		if err != nil {
+			return nil, fmt.Errorf("create adapted inpaint model temp file: %w", err)
+		}
+		adaptedPath = tmp.Name()
+		_ = tmp.Close()
+		wrappedSpec, err := wrapONNXInpaintUint8ToFloat32(modelPath, adaptedPath, ioSpec)
+		if err != nil {
+			_ = os.Remove(adaptedPath)
+			return nil, err
+		}
+		sessionModelPath = adaptedPath
+		sessionSpec = wrappedSpec
+	}
+
 	var (
 		inImgData   []float32
 		inMaskData  []float32
@@ -114,61 +138,79 @@ func getOrOpenInpaintSessionLocked(
 		err         error
 	)
 
-	switch ioSpec.Schema {
+	switch sessionSpec.Schema {
 	case inpaintSchemaDualNCHW:
-		inImgData = make([]float32, 3*ioSpec.InputH*ioSpec.InputW)
-		inImgTensor, err = ort.NewTensor(ort.NewShape(1, 3, int64(ioSpec.InputH), int64(ioSpec.InputW)), inImgData)
+		inImgData = make([]float32, 3*sessionSpec.InputH*sessionSpec.InputW)
+		inImgTensor, err = ort.NewTensor(ort.NewShape(1, 3, int64(sessionSpec.InputH), int64(sessionSpec.InputW)), inImgData)
 		if err != nil {
+			if adaptedPath != "" {
+				_ = os.Remove(adaptedPath)
+			}
 			return nil, err
 		}
-		inMaskData = make([]float32, ioSpec.InputH*ioSpec.InputW)
-		inMaskTens, err = ort.NewTensor(ort.NewShape(1, 1, int64(ioSpec.InputH), int64(ioSpec.InputW)), inMaskData)
+		inMaskData = make([]float32, sessionSpec.InputH*sessionSpec.InputW)
+		inMaskTens, err = ort.NewTensor(ort.NewShape(1, 1, int64(sessionSpec.InputH), int64(sessionSpec.InputW)), inMaskData)
 		if err != nil {
 			_ = inImgTensor.Destroy()
+			if adaptedPath != "" {
+				_ = os.Remove(adaptedPath)
+			}
 			return nil, err
 		}
-		inNames = []string{ioSpec.ImageInputName, ioSpec.MaskInputName}
+		inNames = []string{sessionSpec.ImageInputName, sessionSpec.MaskInputName}
 		inVals = []ort.Value{inImgTensor, inMaskTens}
-		outShape = ort.NewShape(1, 3, int64(ioSpec.OutputH), int64(ioSpec.OutputW))
+		outShape = ort.NewShape(1, 3, int64(sessionSpec.OutputH), int64(sessionSpec.OutputW))
 
 	case inpaintSchemaPacked4ChNCHW:
-		inImgData = make([]float32, 4*ioSpec.InputH*ioSpec.InputW)
-		inImgTensor, err = ort.NewTensor(ort.NewShape(1, 4, int64(ioSpec.InputH), int64(ioSpec.InputW)), inImgData)
+		inImgData = make([]float32, 4*sessionSpec.InputH*sessionSpec.InputW)
+		inImgTensor, err = ort.NewTensor(ort.NewShape(1, 4, int64(sessionSpec.InputH), int64(sessionSpec.InputW)), inImgData)
 		if err != nil {
+			if adaptedPath != "" {
+				_ = os.Remove(adaptedPath)
+			}
 			return nil, err
 		}
-		inNames = []string{ioSpec.ImageInputName}
+		inNames = []string{sessionSpec.ImageInputName}
 		inVals = []ort.Value{inImgTensor}
-		outShape = ort.NewShape(1, 3, int64(ioSpec.OutputH), int64(ioSpec.OutputW))
+		outShape = ort.NewShape(1, 3, int64(sessionSpec.OutputH), int64(sessionSpec.OutputW))
 
 	case inpaintSchemaPacked4ChNHWC:
-		inImgData = make([]float32, ioSpec.InputH*ioSpec.InputW*4)
-		inImgTensor, err = ort.NewTensor(ort.NewShape(1, int64(ioSpec.InputH), int64(ioSpec.InputW), 4), inImgData)
+		inImgData = make([]float32, sessionSpec.InputH*sessionSpec.InputW*4)
+		inImgTensor, err = ort.NewTensor(ort.NewShape(1, int64(sessionSpec.InputH), int64(sessionSpec.InputW), 4), inImgData)
 		if err != nil {
+			if adaptedPath != "" {
+				_ = os.Remove(adaptedPath)
+			}
 			return nil, err
 		}
-		inNames = []string{ioSpec.ImageInputName}
+		inNames = []string{sessionSpec.ImageInputName}
 		inVals = []ort.Value{inImgTensor}
-		outShape = ort.NewShape(1, int64(ioSpec.OutputH), int64(ioSpec.OutputW), 3)
+		outShape = ort.NewShape(1, int64(sessionSpec.OutputH), int64(sessionSpec.OutputW), 3)
 
 	default:
+		if adaptedPath != "" {
+			_ = os.Remove(adaptedPath)
+		}
 		return nil, ErrInvalidAIModel
 	}
 
-	outData := make([]float32, 3*ioSpec.OutputH*ioSpec.OutputW)
+	outData := make([]float32, 3*sessionSpec.OutputH*sessionSpec.OutputW)
 	outTensor, err := ort.NewTensor(outShape, outData)
 	if err != nil {
 		if inMaskTens != nil {
 			_ = inMaskTens.Destroy()
 		}
 		_ = inImgTensor.Destroy()
+		if adaptedPath != "" {
+			_ = os.Remove(adaptedPath)
+		}
 		return nil, err
 	}
 
 	sess, err := ort.NewAdvancedSession(
-		modelPath,
+		sessionModelPath,
 		inNames,
-		[]string{ioSpec.OutputName},
+		[]string{sessionSpec.OutputName},
 		inVals,
 		[]ort.Value{outTensor},
 		nil,
@@ -179,30 +221,40 @@ func getOrOpenInpaintSessionLocked(
 			_ = inMaskTens.Destroy()
 		}
 		_ = inImgTensor.Destroy()
+		if adaptedPath != "" {
+			_ = os.Remove(adaptedPath)
+		}
 		return nil, fmt.Errorf("open inpaint session: %w", err)
+	}
+	if adaptedPath != "" {
+		if remErr := os.Remove(adaptedPath); remErr == nil || os.IsNotExist(remErr) {
+			adaptedPath = ""
+		}
 	}
 
 	inpaintCache = &inpaintCachedSession{
-		modelPath:   modelPath,
-		modelSize:   modelSize,
-		modelMod:    modelMod,
-		runtimePath: runtimePath,
-		runtimeSize: runtimeSize,
-		runtimeMod:  runtimeMod,
-		ioSpec:      ioSpec,
-		inImgData:   inImgData,
-		inMaskData:  inMaskData,
-		outData:     outData,
-		inImgTensor: inImgTensor,
-		inMaskTens:  inMaskTens,
-		outTensor:   outTensor,
-		sess:        sess,
+		modelPath:        modelPath,
+		adaptedModelPath: adaptedPath,
+		modelSize:        modelSize,
+		modelMod:         modelMod,
+		runtimePath:      runtimePath,
+		runtimeSize:      runtimeSize,
+		runtimeMod:       runtimeMod,
+		ioSpec:           ioSpec,
+		inImgData:        inImgData,
+		inMaskData:       inMaskData,
+		outData:          outData,
+		inImgTensor:      inImgTensor,
+		inMaskTens:       inMaskTens,
+		outTensor:        outTensor,
+		sess:             sess,
 	}
 	return inpaintCache, nil
 }
 
-// InpaintAI performs context-cropped ONNX AI inpainting (LaMa / float32 MI-GAN) via pure-onnx
-// and composites only the masked region back onto src with feathered edges so unmasked pixels remain full-res.
+// InpaintAI performs context-cropped ONNX AI inpainting (LaMa float32 or MI-GAN uint8 via
+// streaming Cast boundary adapter) via pure-onnx and composites only the masked region back
+// onto src with feathered edges so unmasked pixels remain full-res.
 func InpaintAI(ctx context.Context, src image.Image, mask []uint8, spec InpaintAISpec) (*image.NRGBA, error) {
 	if src == nil {
 		return nil, ErrEmptyInput
@@ -446,19 +498,36 @@ func fillInpaintInputs(resized *image.NRGBA, mask []uint8, spec onnxInpaintIOSpe
 
 	switch spec.Schema {
 	case inpaintSchemaDualNCHW:
+		uint8Img := spec.ImageElemType == onnxElemTypeUint8
+		uint8Mask := spec.MaskElemType == onnxElemTypeUint8
 		for y := 0; y < h; y++ {
 			rowOff := y * resized.Stride
 			rowBase := y * w
 			for x := 0; x < w; x++ {
 				off := rowOff + x*4
 				idx := rowBase + x
-				inImg[idx] = float32(resized.Pix[off]) * inv255
-				inImg[plane+idx] = float32(resized.Pix[off+1]) * inv255
-				inImg[2*plane+idx] = float32(resized.Pix[off+2]) * inv255
-				if mask[idx] > 127 {
-					inMask[idx] = 1.0
+				if uint8Img {
+					inImg[idx] = float32(resized.Pix[off])
+					inImg[plane+idx] = float32(resized.Pix[off+1])
+					inImg[2*plane+idx] = float32(resized.Pix[off+2])
 				} else {
-					inMask[idx] = 0.0
+					inImg[idx] = float32(resized.Pix[off]) * inv255
+					inImg[plane+idx] = float32(resized.Pix[off+1]) * inv255
+					inImg[2*plane+idx] = float32(resized.Pix[off+2]) * inv255
+				}
+				if uint8Mask {
+					// MI-GAN uint8 convention: 255 = keep, 0 = fill.
+					if mask[idx] > 127 {
+						inMask[idx] = 0.0
+					} else {
+						inMask[idx] = 255.0
+					}
+				} else {
+					if mask[idx] > 127 {
+						inMask[idx] = 1.0
+					} else {
+						inMask[idx] = 0.0
+					}
 				}
 			}
 		}
@@ -534,8 +603,11 @@ func decodeInpaintOutput(outData []float32, spec onnxInpaintIOSpec) *image.NRGBA
 			return 0
 		}
 		var scaled float64
-		// Check [0..255] range BEFORE [-1..1] so negative LaMa overshoots (e.g. -0.2..250) don't blow out to white.
-		if maxV > 1.5 {
+		// Check explicit uint8 output and [0..255] range BEFORE [-1..1] so dark uint8 outputs
+		// or negative LaMa overshoots (e.g. -0.2..250) don't blow out.
+		if spec.OutputElemType == onnxElemTypeUint8 {
+			scaled = f
+		} else if maxV > 1.5 {
 			scaled = f
 		} else if minV < -0.1 || spec.Schema == inpaintSchemaPacked4ChNCHW || spec.Schema == inpaintSchemaPacked4ChNHWC {
 			scaled = (f + 1.0) * 127.5

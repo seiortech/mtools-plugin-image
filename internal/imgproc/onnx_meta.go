@@ -13,6 +13,7 @@ const (
 	minAISide             int64 = 16
 	maxAISide             int64 = 4096
 	onnxElemTypeFloat     int32 = 1
+	onnxElemTypeUint8     int32 = 2
 )
 
 type onnxTensorMeta struct {
@@ -44,10 +45,26 @@ type onnxInpaintIOSpec struct {
 	ImageInputName string
 	MaskInputName  string
 	OutputName     string
+	ImageElemType  int32
+	MaskElemType   int32
+	OutputElemType int32
 	InputW         int
 	InputH         int
 	OutputW        int
 	OutputH        int
+}
+
+func (s onnxInpaintIOSpec) needsUint8Adapter() bool {
+	return s.ImageElemType == onnxElemTypeUint8 ||
+		s.MaskElemType == onnxElemTypeUint8 ||
+		s.OutputElemType == onnxElemTypeUint8
+}
+
+func elemTypeOrFloat(t int32) int32 {
+	if t == 0 {
+		return onnxElemTypeFloat
+	}
+	return t
 }
 
 type protoReader struct {
@@ -755,8 +772,8 @@ func selectInpaintIO(rawInputs, outputs []onnxTensorMeta, initializers map[strin
 		if _, isInit := initializers[in.Name]; isInit {
 			continue
 		}
-		if in.ElemType != 0 && in.ElemType != onnxElemTypeFloat {
-			return onnxInpaintIOSpec{}, fmt.Errorf("%w: unsupported input %q element type %d (requires float32)", ErrInvalidAIModel, in.Name, in.ElemType)
+		if in.ElemType != 0 && in.ElemType != onnxElemTypeFloat && in.ElemType != onnxElemTypeUint8 {
+			return onnxInpaintIOSpec{}, fmt.Errorf("%w: unsupported input %q element type %d (requires float32 or uint8)", ErrInvalidAIModel, in.Name, in.ElemType)
 		}
 		inputs = append(inputs, in)
 	}
@@ -770,8 +787,8 @@ func selectInpaintIO(rawInputs, outputs []onnxTensorMeta, initializers map[strin
 		return onnxInpaintIOSpec{}, fmt.Errorf("%w: model missing input or output tensors", ErrInvalidAIModel)
 	}
 	out := validOutputs[0]
-	if out.ElemType != 0 && out.ElemType != onnxElemTypeFloat {
-		return onnxInpaintIOSpec{}, fmt.Errorf("%w: unsupported output element type %d (requires float32)", ErrInvalidAIModel, out.ElemType)
+	if out.ElemType != 0 && out.ElemType != onnxElemTypeFloat && out.ElemType != onnxElemTypeUint8 {
+		return onnxInpaintIOSpec{}, fmt.Errorf("%w: unsupported output element type %d (requires float32 or uint8)", ErrInvalidAIModel, out.ElemType)
 	}
 
 	if len(inputs) >= 2 {
@@ -833,6 +850,9 @@ func selectInpaintIO(rawInputs, outputs []onnxTensorMeta, initializers map[strin
 			ImageInputName: imgIn.Name,
 			MaskInputName:  maskIn.Name,
 			OutputName:     out.Name,
+			ImageElemType:  elemTypeOrFloat(imgIn.ElemType),
+			MaskElemType:   elemTypeOrFloat(maskIn.ElemType),
+			OutputElemType: elemTypeOrFloat(out.ElemType),
 			InputW:         inW,
 			InputH:         inH,
 			OutputW:        outW,
@@ -842,6 +862,9 @@ func selectInpaintIO(rawInputs, outputs []onnxTensorMeta, initializers map[strin
 
 	// Single 4-channel packed input (e.g. MI-GAN float32 [1,4,H,W] or [1,H,W,4]).
 	in := inputs[0]
+	if in.ElemType == onnxElemTypeUint8 || out.ElemType == onnxElemTypeUint8 {
+		return onnxInpaintIOSpec{}, fmt.Errorf("%w: packed 4-channel inpaint model requires float32", ErrInvalidAIModel)
+	}
 	if len(in.Dims) != 4 {
 		return onnxInpaintIOSpec{}, fmt.Errorf("%w: expected 4D packed input, got %dD", ErrInvalidAIModel, len(in.Dims))
 	}
@@ -867,6 +890,8 @@ func selectInpaintIO(rawInputs, outputs []onnxTensorMeta, initializers map[strin
 			Schema:         inpaintSchemaPacked4ChNCHW,
 			ImageInputName: in.Name,
 			OutputName:     out.Name,
+			ImageElemType:  onnxElemTypeFloat,
+			OutputElemType: onnxElemTypeFloat,
 			InputW:         inW,
 			InputH:         inH,
 			OutputW:        outW,
@@ -890,6 +915,8 @@ func selectInpaintIO(rawInputs, outputs []onnxTensorMeta, initializers map[strin
 			Schema:         inpaintSchemaPacked4ChNHWC,
 			ImageInputName: in.Name,
 			OutputName:     out.Name,
+			ImageElemType:  onnxElemTypeFloat,
+			OutputElemType: onnxElemTypeFloat,
 			InputW:         inW,
 			InputH:         inH,
 			OutputW:        outW,

@@ -213,7 +213,7 @@
         {
           "id": "inpaint",
           "name": "AI Inpaint Model (MI-GAN / LaMa)",
-          "description": "Optional ONNX model (~13-208 MB) and ONNX Runtime for AI object removal in Edit & Erase.",
+          "description": "Optional ONNX model (~29-208 MB) and ONNX Runtime for AI object removal in Edit & Erase.",
           "install_url": "https://huggingface.co/lxfater/inpaint-web"
         }
       ],

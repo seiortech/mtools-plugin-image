@@ -216,18 +216,21 @@ func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit 
 			Unit:    "%",
 			Message: "Preparing AI Inpaint model download...",
 		})
-		modelPath, rtPath, err := imgproc.FetchInpaintModelAndRuntimePaths(
-			ctx,
+		targetDir := resolveDownloadDir(params.Inputs, params.SharedToolsDir(), dataDir)
+		_, rtPath := imgproc.ResolveInpaintModelComponentsIn(
 			params.SharedToolsDir(),
 			dataDir,
-			strings.TrimSpace(params.Settings["inpaint_model_path"]),
+			"",
 			strings.TrimSpace(params.Settings["onnx_runtime_path"]),
-			variant,
-			imgproc.ModelFetcherConfig{},
-			func(done, total float64, stage string) {
+		)
+		base := 0.0
+		span := 100.0
+		if rtPath == "" {
+			var err error
+			rtPath, err = imgproc.FetchONNXRuntime(ctx, targetDir, imgproc.ModelFetcherConfig{}, func(done, total float64, stage string) {
 				pct := 0.0
 				if total > 0 {
-					pct = done / total * 100
+					pct = (done / total) * 40.0
 				}
 				_ = emit(pluginapi.Progress{
 					JobID:   params.JobID,
@@ -236,16 +239,39 @@ func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit 
 					Unit:    "%",
 					Message: stage,
 				})
-			},
-		)
+			})
+			if err != nil {
+				logger.Error("ONNX Runtime fetch failed for inpaint model", "component", "runner", "variant", string(variant), "error", pluginapi.RedactString(err.Error()))
+				return pluginapi.RunResult{JobID: params.JobID}, err
+			}
+			base = 40.0
+			span = 60.0
+		}
+		modelPath, err := imgproc.FetchInpaintModel(ctx, targetDir, variant, imgproc.ModelFetcherConfig{}, func(done, total float64, stage string) {
+			pct := base
+			if total > 0 {
+				pct = base + (done/total)*span
+			}
+			_ = emit(pluginapi.Progress{
+				JobID:   params.JobID,
+				Done:    pct,
+				Total:   100,
+				Unit:    "%",
+				Message: stage,
+			})
+		})
 		if err != nil {
 			logger.Error("inpaint model fetch failed", "component", "runner", "variant", string(variant), "error", pluginapi.RedactString(err.Error()))
 			return pluginapi.RunResult{JobID: params.JobID}, err
 		}
 		logger.Info("inpaint model ready", "component", "runner", "variant", string(variant), "model", filepath.Base(modelPath))
+		outputs := []string{modelPath}
+		if rtPath != "" {
+			outputs = append(outputs, rtPath)
+		}
 		return pluginapi.RunResult{
 			JobID:   params.JobID,
-			Outputs: []string{modelPath, rtPath},
+			Outputs: outputs,
 			Summary: "AI Inpaint model ready at " + modelPath,
 		}, nil
 
