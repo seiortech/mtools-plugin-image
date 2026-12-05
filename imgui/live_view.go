@@ -84,6 +84,12 @@ func (u *LiveUI) buildTreeLocked() pluginapi.UITree {
 	if u.fullscreenOpen && len(u.items) > 0 && u.selectedIdx >= 0 && u.selectedIdx < len(u.items) {
 		rootChildren = append(rootChildren, u.buildFullscreenDialogLocked())
 	}
+	if u.localWarnOpen {
+		rootChildren = append(rootChildren, u.buildLocalWarningDialogLocked())
+	}
+	if u.profilesModalOpen {
+		rootChildren = append(rootChildren, u.buildAIProfilesDialogLocked())
+	}
 
 	root := liveNode("root.col", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
 		Gap:     0,

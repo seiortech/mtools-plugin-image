@@ -90,9 +90,20 @@ func (s *imageServer) Inspect(ctx context.Context, params pluginapi.InspectParam
 		inpaintHelper.Message = fmt.Sprintf("ONNX Runtime (%s) found; AI Inpaint model not installed.", filepath.Base(rtPath))
 	}
 
+	sdPath := imgproc.ResolveSDCLIEngine(params.SharedToolsDir(), dataDir, params.Settings["sd_cli_path"])
+	sdHelper := pluginapi.HelperStatus{
+		Found:   sdPath != "",
+		Path:    sdPath,
+		Message: "Optional local offline AI Prompt engine (sd-cli) not installed.",
+	}
+	if sdPath != "" {
+		sdHelper.Message = fmt.Sprintf("Local AI Prompt engine (%s) ready.", filepath.Base(sdPath))
+	}
+
 	helpers := map[string]pluginapi.HelperStatus{
 		"u2net":   helper,
 		"inpaint": inpaintHelper,
+		"sdcpp":   sdHelper,
 	}
 	if !helper.Found || !inpaintHelper.Found {
 		logger.Debug("inspect helper status", "component", "runner", "u2net_ready", helper.Found, "inpaint_ready", inpaintHelper.Found)
@@ -201,6 +212,32 @@ func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit 
 			JobID:   params.JobID,
 			Outputs: []string{rtPath},
 			Summary: "ONNX Runtime installed at " + rtPath,
+		}, nil
+
+	case "fetch_sd_cli":
+		logger.Info("fetching sd-cli engine", "component", "runner", "action", params.Action)
+		targetDir := resolveDownloadDir(params.Inputs, params.SharedToolsDir(), dataDir)
+		sdPath, err := imgproc.FetchSDCLIEngine(ctx, targetDir, imgproc.ModelFetcherConfig{}, func(done, total float64, stage string) {
+			pct := 50.0
+			if total > 0 {
+				pct = (done / total) * 100
+			}
+			_ = emit(pluginapi.Progress{
+				JobID:   params.JobID,
+				Done:    pct,
+				Total:   100,
+				Unit:    "%",
+				Message: stage,
+			})
+		})
+		if err != nil {
+			logger.Error("sd-cli fetch failed", "component", "runner", "error", pluginapi.RedactString(err.Error()))
+			return pluginapi.RunResult{JobID: params.JobID}, err
+		}
+		return pluginapi.RunResult{
+			JobID:   params.JobID,
+			Outputs: []string{sdPath},
+			Summary: "sd-cli installed at " + sdPath,
 		}, nil
 
 	case "fetch_inpaint_model", "fetch_inpaint_model_lama":

@@ -9,6 +9,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -732,6 +733,48 @@ func TestLiveUILocaleParity(t *testing.T) {
 	}
 }
 
+func TestLiveUIAllTranslationKeysExist(t *testing.T) {
+	load := func(path string) map[string]string {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		var doc struct {
+			Strings map[string]string `json:"strings"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal %s: %v", path, err)
+		}
+		return doc.Strings
+	}
+	en := load(filepath.Join("locales", "en.json"))
+	id := load(filepath.Join("locales", "id.json"))
+
+	re := regexp.MustCompile(`\bu\.t\("([^"]+)"`)
+	goFiles, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range goFiles {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range re.FindAllStringSubmatch(string(src), -1) {
+			key := m[1]
+			if _, ok := en[key]; !ok {
+				t.Errorf("%s references missing en.json key %q", f, key)
+			}
+			if _, ok := id[key]; !ok {
+				t.Errorf("%s references missing id.json key %q", f, key)
+			}
+		}
+	}
+}
+
 func TestLiveUIStatusBoxWCAGContrast(t *testing.T) {
 	for _, tone := range []string{"danger", "success", "accent"} {
 		box := statusBox("test.box", tone, "Error: sample")
@@ -858,5 +901,256 @@ func TestLiveUIComparePeekApplyEditsCalloutVisibilityRevealGuard(t *testing.T) {
 	live.mu.Unlock()
 	if err := tree.Validate(); err != nil {
 		t.Fatalf("edit tree.Validate after callout+hide: %v", err)
+	}
+}
+
+func TestLiveUIAIPromptFlowAndProfilesModal(t *testing.T) {
+	dir := t.TempDir()
+	imgPath := writeTinyPNG(t, dir, "sample.png")
+
+	live, err := NewLiveUI(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = live.Close(context.Background()) })
+
+	_, err = live.OpenWithFiles(context.Background(), pluginapi.UIOpenParams{
+		Tool: "image",
+		Lang: "en",
+		Settings: map[string]string{
+			pluginapi.SettingPluginDataDir: dir,
+		},
+	}, []string{imgPath}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Switch to Edit & Erase -> AI Prompt
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 1, Node: "tab.mode", Kind: pluginapi.UIEventChange, Value: "edit"}, nil)
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 2, Node: "edit.tool.ai_prompt", Kind: pluginapi.UIEventClick}, nil)
+
+	live.mu.Lock()
+	tree := live.buildTreeLocked()
+	live.mu.Unlock()
+	if err := tree.Validate(); err != nil {
+		t.Fatalf("ai_prompt tree.Validate failed: %v", err)
+	}
+
+	// Open Profiles modal -> create custom local-HTTP API profile -> Save
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 3, Node: "btn.prompt_profiles", Kind: pluginapi.UIEventClick}, nil)
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 4, Node: "btn.profiles_new_api", Kind: pluginapi.UIEventClick}, nil)
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 5, Node: "profiles.name", Kind: pluginapi.UIEventChange, Value: "My Custom Endpoint"}, nil)
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 6, Node: "profiles.base_url", Kind: pluginapi.UIEventChange, Value: "http://127.0.0.1:8188/v1"}, nil)
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 7, Node: "profiles.model", Kind: pluginapi.UIEventChange, Value: "flux-dev"}, nil)
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 8, Node: "chk.profiles_allow_local_http", Kind: pluginapi.UIEventClick}, nil)
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 9, Node: "btn.profiles_save", Kind: pluginapi.UIEventClick}, nil)
+
+	live.mu.Lock()
+	if live.profilesModalOpen || live.profileFormErr != "" {
+		t.Fatalf("expected modal closed with no form error, open=%v err=%q", live.profilesModalOpen, live.profileFormErr)
+	}
+	savedID := live.promptProfileID
+	tree = live.buildTreeLocked()
+	live.mu.Unlock()
+	if err := tree.Validate(); err != nil {
+		t.Fatalf("tree.Validate after profile save: %v", err)
+	}
+
+	// Verify persistence across new AIProfileStore
+	reloaded := imgproc.NewAIProfileStore(dir)
+	if p, ok := reloaded.Get(savedID); !ok || p.Name != "My Custom Endpoint" {
+		t.Fatalf("expected persisted custom profile %q, got ok=%v p=%+v", savedID, ok, p)
+	}
+
+	// Verify tracked promptResultFiles are removed on Close()
+	tempRes := filepath.Join(dir, "prompt_temp.png")
+	if err := os.WriteFile(tempRes, []byte("png"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	live.mu.Lock()
+	live.promptResultFiles[tempRes] = struct{}{}
+	live.mu.Unlock()
+
+	if err := live.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := os.Stat(tempRes); !os.IsNotExist(err) {
+		t.Fatalf("expected tracked promptResultFile %s removed on Close", tempRes)
+	}
+}
+
+func TestLiveUILocalWarningModalAndDiskGuard(t *testing.T) {
+	dir := t.TempDir()
+	imgPath := writeTinyPNG(t, dir, "sample.png")
+
+	live, err := NewLiveUI(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = live.Close(context.Background()) })
+
+	_, err = live.OpenWithFiles(context.Background(), pluginapi.UIOpenParams{
+		Tool: "image",
+		Lang: "en",
+		Settings: map[string]string{
+			pluginapi.SettingPluginDataDir: dir,
+		},
+	}, []string{imgPath}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 1, Node: "tab.mode", Kind: pluginapi.UIEventChange, Value: "edit"}, nil)
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 2, Node: "edit.tool.ai_prompt", Kind: pluginapi.UIEventClick}, nil)
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 3, Node: "edit.prompt_profile", Kind: pluginapi.UIEventChange, Value: "preset:local:sd15-inpaint"}, nil)
+
+	// Clicking Download Engine & Model without prior acknowledgment must open the blocking local warning dialog
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 4, Node: "btn.prompt_dl_local", Kind: pluginapi.UIEventClick}, nil)
+
+	live.mu.Lock()
+	if !live.localWarnOpen || live.localWarnPendingAction != "download" {
+		live.mu.Unlock()
+		t.Fatalf("expected localWarnOpen=true action=download, got open=%v action=%q", live.localWarnOpen, live.localWarnPendingAction)
+	}
+	tree := live.buildTreeLocked()
+	live.mu.Unlock()
+	if err := tree.Validate(); err != nil {
+		t.Fatalf("local warning dialog tree.Validate failed: %v", err)
+	}
+
+	// "Use API Model Instead" switches back to default API profile and closes modal
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 5, Node: "btn.prompt_local_warn_use_api", Kind: pluginapi.UIEventClick}, nil)
+	live.mu.Lock()
+	if live.localWarnOpen || live.promptProfileID != imgproc.DefaultAPIProfileID {
+		live.mu.Unlock()
+		t.Fatalf("expected switch to API profile %q, got open=%v id=%q", imgproc.DefaultAPIProfileID, live.localWarnOpen, live.promptProfileID)
+	}
+	live.mu.Unlock()
+
+	// Switch back to local, trigger apply, and confirm acknowledgment persists
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 6, Node: "edit.prompt_profile", Kind: pluginapi.UIEventChange, Value: "preset:local:sd15-inpaint"}, nil)
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 7, Node: "edit.prompt_text", Kind: pluginapi.UIEventChange, Value: "warm sunset"}, nil)
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 8, Node: "btn.prompt_apply", Kind: pluginapi.UIEventClick}, nil)
+
+	live.mu.Lock()
+	if !live.localWarnOpen || live.localWarnPendingAction != "apply" {
+		live.mu.Unlock()
+		t.Fatalf("expected localWarnOpen=true action=apply, got open=%v action=%q", live.localWarnOpen, live.localWarnPendingAction)
+	}
+	live.mu.Unlock()
+
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 9, Node: "btn.prompt_local_warn_confirm", Kind: pluginapi.UIEventClick}, nil)
+	live.mu.Lock()
+	ack := live.aiProfileStore.IsLocalAcknowledged("preset:local:sd15-inpaint")
+	live.mu.Unlock()
+	if !ack {
+		t.Fatalf("expected local profile marked acknowledged after confirm")
+	}
+}
+
+func TestLiveUIRedesignedProfilesModalAndCustomCloudflare(t *testing.T) {
+	dir := t.TempDir()
+	imgPath := writeTinyPNG(t, dir, "sample.png")
+
+	live, err := NewLiveUI(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = live.Close(context.Background()) })
+
+	_, err = live.OpenWithFiles(context.Background(), pluginapi.UIOpenParams{
+		Tool: "image",
+		Lang: "en",
+		Settings: map[string]string{
+			pluginapi.SettingPluginDataDir: dir,
+		},
+	}, []string{imgPath}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 1, Node: "tab.mode", Kind: pluginapi.UIEventChange, Value: "edit"}, nil)
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 2, Node: "edit.tool.ai_prompt", Kind: pluginapi.UIEventClick}, nil)
+
+	// 1. Inline Quick API Key in sidebar unlocks both GPT Image presets
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 3, Node: "prompt.quick_key", Kind: pluginapi.UIEventChange, Value: "sk-inline-openai"}, nil)
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 4, Node: "btn.prompt_quick_key_save", Kind: pluginapi.UIEventClick}, nil)
+
+	live.mu.Lock()
+	pMini, ok := live.aiProfileStore.Get("preset:openai:gpt-image-1-mini")
+	tree := live.buildTreeLocked()
+	live.mu.Unlock()
+	if !ok || pMini.APIKey != "sk-inline-openai" {
+		t.Fatalf("expected shared OpenAI key on gpt-image-1-mini, got ok=%v key=%q", ok, pMini.APIKey)
+	}
+	if findTestNode(tree.Root, "prompt.quick_key_card") != nil {
+		t.Fatal("expected inline quick_key_card hidden once OpenAI key is saved")
+	}
+
+	// 2. Open modal -> verify non-blocking DialogBase + proper Close label
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 5, Node: "btn.prompt_profiles", Kind: pluginapi.UIEventClick}, nil)
+	live.mu.Lock()
+	tree = live.buildTreeLocked()
+	live.mu.Unlock()
+	if err := tree.Validate(); err != nil {
+		t.Fatalf("presets modal tree.Validate failed: %v", err)
+	}
+	dlgNode := findTestNode(tree.Root, "prompt.profiles_dialog")
+	if dlgNode == nil {
+		t.Fatal("expected prompt.profiles_dialog")
+	}
+	dlgProps, err := pluginapi.DecodeProps[pluginapi.UIDialogProps](*dlgNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dlgProps.Blocking {
+		t.Fatal("expected prompt.profiles_dialog Blocking=false for native Escape/X close")
+	}
+	closeNode := findTestNode(tree.Root, "btn.profiles_close")
+	if closeNode == nil {
+		t.Fatal("expected btn.profiles_close")
+	}
+	closeProps, err := pluginapi.DecodeProps[pluginapi.UIButtonProps](*closeNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if closeProps.Label != "Close" {
+		t.Fatalf("expected btn.profiles_close label \"Close\", got %q", closeProps.Label)
+	}
+
+	// 3. Switch to Custom API tab -> blank fields -> paste Cloudflare URL -> 1-click switch -> Save
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 6, Node: "profiles.tabs", Kind: pluginapi.UIEventChange, Value: "custom"}, nil)
+	live.mu.Lock()
+	if live.profileDraft.BaseURL != "" || live.profileDraft.Model != "" || live.profileDraft.Name != "" {
+		live.mu.Unlock()
+		t.Fatalf("expected blank custom draft, got %+v", live.profileDraft)
+	}
+	live.mu.Unlock()
+
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 7, Node: "profiles.base_url", Kind: pluginapi.UIEventChange, Value: "https://api.cloudflare.com/client/v4/accounts/acct123/ai/run/@cf/black-forest-labs/flux-1-schnell"}, nil)
+	live.mu.Lock()
+	tree = live.buildTreeLocked()
+	live.mu.Unlock()
+	if err := tree.Validate(); err != nil {
+		t.Fatalf("custom tab tree.Validate failed: %v", err)
+	}
+	if findTestNode(tree.Root, "btn.profiles_switch_cf") == nil {
+		t.Fatal("expected Cloudflare format hint button when pasting Cloudflare URL under OpenAI-Compatible")
+	}
+
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 8, Node: "btn.profiles_switch_cf", Kind: pluginapi.UIEventClick}, nil)
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 9, Node: "profiles.name", Kind: pluginapi.UIEventChange, Value: "My Cloudflare Flux"}, nil)
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 10, Node: "profiles.api_key", Kind: pluginapi.UIEventChange, Value: "cf-tok"}, nil)
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 11, Node: "btn.profiles_save", Kind: pluginapi.UIEventClick}, nil)
+
+	live.mu.Lock()
+	if live.profilesModalOpen || live.profileFormErr != "" {
+		live.mu.Unlock()
+		t.Fatalf("expected modal closed after saving custom Cloudflare profile, open=%v err=%q", live.profilesModalOpen, live.profileFormErr)
+	}
+	saved, ok := live.aiProfileStore.Get(live.promptProfileID)
+	live.mu.Unlock()
+	if !ok || saved.Provider != imgproc.AIProviderCloudflare || saved.Name != "My Cloudflare Flux" {
+		t.Fatalf("expected active saved Cloudflare profile, got ok=%v %+v", ok, saved)
 	}
 }

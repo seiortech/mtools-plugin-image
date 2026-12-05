@@ -424,6 +424,49 @@ type LiveUI struct {
 	editPreviewErr         string
 	paletteAsset           string
 
+	// AI Prompt Editing state
+	aiProfileStore           *imgproc.AIProfileStore
+	promptProfileID          string
+	promptText               string
+	promptNegText            string
+	promptMaskMode           bool
+	pendingPromptMaskStrokes []imgproc.MaskStroke
+	promptStrength           int
+	promptFeatherPx          int
+	promptSteps              int
+	promptShowAdvanced       bool
+	promptRunning            bool
+	promptJobSeq             uint64
+	promptJobID              uint64
+	promptCancel             context.CancelFunc
+	promptProgressDone       int
+	promptProgressTotal      int
+	promptProgressMsg        string
+	promptErr                string
+	promptDownloading        bool
+	promptDownloadCancel     context.CancelFunc
+	customSDCLIPath          string
+	sdCLIFound               bool
+	localModelReady          bool
+	localPreflight           imgproc.LocalPreflightReport
+	localWarnOpen            bool
+	localWarnPendingAction   string
+	profilesModalOpen        bool
+	profilesModalTab         string // "presets", "custom", "local"
+	profileEditID            string
+	profileDraft             imgproc.AIModelProfile
+	profileDraftGen          uint64
+	profileShowSecret        bool
+	profileOpenAIKeyDraft    string
+	profileGeminiKeyDraft    string
+	profileShowOpenAIKey     bool
+	profileShowGeminiKey     bool
+	profileFormErr           string
+	profileFormSavedMsg      string
+	promptQuickKeyDraft      string
+	profileBtnTargets        map[string]string
+	promptResultFiles        map[string]struct{}
+
 	// Output & Job state
 	outDir             string
 	suffix             string
@@ -493,6 +536,7 @@ func NewLiveUI(dataDir string) (*LiveUI, error) {
 		suffix:         "_out",
 	}
 	u.initEditDefaults()
+	u.initPromptDefaults()
 	return u, nil
 }
 
@@ -505,6 +549,8 @@ type batchOutcome struct {
 
 func (u *LiveUI) resetTransientEditStateLocked() {
 	u.pendingMaskStrokes = nil
+	u.pendingPromptMaskStrokes = nil
+	u.promptErr = ""
 	u.editClonePicking = false
 	u.editCloneSrc = nil
 	u.editEyedropper = false
@@ -550,6 +596,28 @@ func mapImgprocError(u *LiveUI, err error) string {
 		return tr("err.invalid_output_dir")
 	case errors.Is(err, imgproc.ErrTargetUnreachable):
 		return tr("err.target_unreachable")
+	case errors.Is(err, imgproc.ErrEmptyPrompt):
+		return tr("prompt.err_empty")
+	case errors.Is(err, imgproc.ErrMissingAIProfile):
+		return tr("prompt.err_no_profile")
+	case errors.Is(err, imgproc.ErrMissingAPIKey):
+		return tr("prompt.err_missing_key")
+	case errors.Is(err, imgproc.ErrInvalidEndpointURL):
+		return tr("prompt.err_invalid_url")
+	case errors.Is(err, imgproc.ErrAIProviderAuth):
+		return tr("prompt.err_auth")
+	case errors.Is(err, imgproc.ErrAIProviderRateLimit):
+		return tr("prompt.err_rate_limit")
+	case errors.Is(err, imgproc.ErrMissingLocalEngine):
+		return tr("prompt.err_missing_sdcli")
+	case errors.Is(err, imgproc.ErrMissingLocalModel):
+		return tr("prompt.err_missing_local_model")
+	case errors.Is(err, imgproc.ErrMissingAIResult):
+		return tr("prompt.err_missing_result")
+	case errors.Is(err, imgproc.ErrInsufficientDiskSpace):
+		return tr("prompt.err_disk_space")
+	case errors.Is(err, imgproc.ErrAIProviderFailed):
+		return pluginapi.RedactString(err.Error())
 	default:
 		return pluginapi.RedactString(err.Error())
 	}
@@ -573,6 +641,8 @@ func (u *LiveUI) Close(ctx context.Context) error {
 		u.cancelJob,
 		u.downloadCancel,
 		u.inpaintDownloadCancel,
+		u.promptCancel,
+		u.promptDownloadCancel,
 		u.probeCancel,
 		u.sessionCancel,
 	} {
@@ -585,6 +655,8 @@ func (u *LiveUI) Close(ctx context.Context) error {
 	u.cancelJob = nil
 	u.downloadCancel = nil
 	u.inpaintDownloadCancel = nil
+	u.promptCancel = nil
+	u.promptDownloadCancel = nil
 	u.probeCancel = nil
 
 	var assetsDir string
@@ -601,6 +673,11 @@ func (u *LiveUI) Close(ctx context.Context) error {
 		toRemove = append(toRemove, u.paletteAsset)
 		u.paletteAsset = ""
 	}
+	var promptTempFiles []string
+	for p := range u.promptResultFiles {
+		promptTempFiles = append(promptTempFiles, p)
+	}
+	u.promptResultFiles = nil
 	u.previewLRU.Clear()
 	u.mu.Unlock()
 
@@ -623,6 +700,9 @@ func (u *LiveUI) Close(ctx context.Context) error {
 	}
 
 	removeAssetFiles(assetsDir, toRemove)
+	for _, p := range promptTempFiles {
+		_ = os.Remove(p)
+	}
 	imgproc.CloseAISession()
 	if u.lastSession != nil {
 		u.lastSession.Logger().Info("live ui closed", "component", "liveui")
@@ -691,8 +771,10 @@ func (u *LiveUI) Open(ctx context.Context, params pluginapi.UIOpenParams, sessio
 	}
 	u.initViewportLocked(params.Viewport)
 	u.applySettingsLocked(params.Settings)
+	u.ensureAIProfileStoreLocked()
 	u.refreshAIStatusLocked()
 	u.refreshInpaintAIStatusLocked()
+	u.refreshLocalPromptStatusLocked()
 	u.ensurePaletteAssetLocked(session)
 	u.syncSelectedPreviewFromCacheLocked()
 	u.rev++
@@ -722,6 +804,8 @@ func (u *LiveUI) OpenWithFiles(ctx context.Context, params pluginapi.UIOpenParam
 	if pd := strings.TrimSpace(params.Settings[pluginapi.SettingPluginDataDir]); pd != "" && pd != u.dataDir {
 		u.dataDir = pd
 		u.history = imgproc.NewHistoryStore(pd)
+		u.aiProfileStore = imgproc.NewAIProfileStore(pd)
+		u.promptProfileID = u.aiProfileStore.DefaultProfileID()
 	}
 	u.sharedToolsDir = params.SharedToolsDir()
 	if u.sharedToolsDir == "" && session != nil {
@@ -729,8 +813,10 @@ func (u *LiveUI) OpenWithFiles(ctx context.Context, params pluginapi.UIOpenParam
 	}
 	u.initViewportLocked(params.Viewport)
 	u.applySettingsLocked(params.Settings)
+	u.ensureAIProfileStoreLocked()
 	u.refreshAIStatusLocked()
 	u.refreshInpaintAIStatusLocked()
+	u.refreshLocalPromptStatusLocked()
 	u.ensurePaletteAssetLocked(session)
 	if len(files) > 0 {
 		u.addPathsLocked(files)
@@ -782,6 +868,9 @@ func (u *LiveUI) applySettingsLocked(settings map[string]string) {
 	}
 	if v, ok := settings["inpaint_model_path"]; ok {
 		u.customInpaintModelPath = strings.TrimSpace(v)
+	}
+	if v, ok := settings["sd_cli_path"]; ok {
+		u.customSDCLIPath = strings.TrimSpace(v)
 	}
 	if v := strings.TrimSpace(settings["default_quality"]); v != "" && !u.qualityDirty {
 		if q, err := strconv.Atoi(v); err == nil && q >= 10 && q <= 100 {
@@ -845,8 +934,10 @@ func (u *LiveUI) reloadSettingsFromDiskLocked(session *pluginapi.UISession) {
 	}
 	u.lastSettings = merged
 	u.applySettingsLocked(merged)
+	u.ensureAIProfileStoreLocked()
 	u.refreshAIStatusLocked()
 	u.refreshInpaintAIStatusLocked()
+	u.refreshLocalPromptStatusLocked()
 	if session != nil && merged[pluginapi.SettingLogLevel] != "" {
 		session.SetLogLevel(merged[pluginapi.SettingLogLevel])
 	}
@@ -988,6 +1079,12 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 				}
 			case "Escape":
 				switch {
+				case u.localWarnOpen:
+					u.localWarnOpen = false
+					u.localWarnPendingAction = ""
+				case u.profilesModalOpen:
+					u.profilesModalOpen = false
+					u.profileFormErr = ""
 				case u.fullscreenOpen:
 					u.fullscreenOpen = false
 				case u.editEyedropper || u.bgKeyEyedropper:
@@ -997,6 +1094,8 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 					u.editClonePicking = false
 				case len(u.pendingMaskStrokes) > 0:
 					u.pendingMaskStrokes = nil
+	u.pendingPromptMaskStrokes = nil
+	u.promptErr = ""
 				default:
 					u.statusMsg = ""
 					u.errorMsg = ""

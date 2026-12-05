@@ -59,6 +59,17 @@ var (
 	ErrEmptyMask           = errors.New("object removal mask is empty")
 	ErrInvalidEditOp       = errors.New("invalid edit operation")
 	ErrUnknownAction       = errors.New("unknown action")
+	ErrEmptyPrompt         = errors.New("prompt cannot be empty")
+	ErrMissingAIProfile    = errors.New("AI model profile not found")
+	ErrMissingAPIKey       = errors.New("API key required for this model profile")
+	ErrInvalidEndpointURL  = errors.New("invalid AI endpoint URL")
+	ErrAIProviderAuth      = errors.New("AI provider authentication failed")
+	ErrAIProviderRateLimit = errors.New("AI provider rate limit exceeded")
+	ErrAIProviderFailed    = errors.New("AI prompt edit failed")
+	ErrMissingLocalEngine  = errors.New("local AI engine (sd-cli) not installed")
+	ErrMissingLocalModel   = errors.New("local AI model files not installed")
+	ErrMissingAIResult     = errors.New("cached AI edit result is missing")
+	ErrInsufficientDiskSpace = errors.New("insufficient free disk space")
 )
 
 type EncodeOptions struct {

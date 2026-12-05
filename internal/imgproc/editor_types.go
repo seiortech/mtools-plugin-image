@@ -167,6 +167,7 @@ const (
 	EditOpShape     EditOpKind = "shape"
 	EditOpText      EditOpKind = "text"
 	EditOpCallout   EditOpKind = "callout"
+	EditOpAIPrompt  EditOpKind = "ai_prompt"
 )
 
 type InpaintOp struct {
@@ -239,6 +240,19 @@ type CalloutOp struct {
 	ColorHex   string  `json:"color_hex"`
 }
 
+type AIPromptOp struct {
+	Prompt         string       `json:"prompt"`
+	NegativePrompt string       `json:"negative_prompt,omitempty"`
+	ProfileID      string       `json:"profile_id"`
+	Provider       string       `json:"provider"`
+	Model          string       `json:"model"`
+	Strength       float64      `json:"strength,omitempty"`
+	Strokes        []MaskStroke `json:"strokes,omitempty"`
+	AutoFillLoops  bool         `json:"auto_fill_loops,omitempty"`
+	FeatherPx      int          `json:"feather_px,omitempty"`
+	ResultPath     string       `json:"result_path"`
+}
+
 type EditOp struct {
 	ID        string       `json:"id"`
 	Kind      EditOpKind   `json:"kind"`
@@ -253,6 +267,7 @@ type EditOp struct {
 	Shape     *ShapeOp     `json:"shape,omitempty"`
 	Text      *TextOp      `json:"text,omitempty"`
 	Callout   *CalloutOp   `json:"callout,omitempty"`
+	AIPrompt  *AIPromptOp  `json:"aiprompt,omitempty"`
 }
 
 type AdjustmentsSpec struct {
@@ -476,6 +491,18 @@ func cloneEditOp(op EditOp) EditOp {
 	if op.Callout != nil {
 		cp := *op.Callout
 		op.Callout = &cp
+	}
+	if op.AIPrompt != nil {
+		cp := *op.AIPrompt
+		if len(op.AIPrompt.Strokes) > 0 {
+			cp.Strokes = make([]MaskStroke, len(op.AIPrompt.Strokes))
+			for i, st := range op.AIPrompt.Strokes {
+				stCp := st
+				stCp.Points = append([]PointNorm(nil), st.Points...)
+				cp.Strokes[i] = stCp
+			}
+		}
+		op.AIPrompt = &cp
 	}
 	return op
 }

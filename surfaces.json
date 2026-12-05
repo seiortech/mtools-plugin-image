@@ -201,6 +201,11 @@
           "id": "fetch_onnxruntime_lib",
           "label": "Download ONNX Runtime",
           "inputs": ["output_dir"]
+        },
+        {
+          "id": "fetch_sd_cli",
+          "label": "Download Local AI Engine (sd-cli)",
+          "inputs": ["output_dir"]
         }
       ],
       "helpers": [
@@ -215,6 +220,12 @@
           "name": "AI Inpaint Model (MI-GAN / LaMa)",
           "description": "Optional ONNX model (~29-208 MB) and ONNX Runtime for AI object removal in Edit & Erase.",
           "install_url": "https://huggingface.co/lxfater/inpaint-web"
+        },
+        {
+          "id": "sdcpp",
+          "name": "Local Prompt AI Engine (sd-cli)",
+          "description": "Optional stable-diffusion.cpp CLI for offline AI Prompt Editing (requires >=8 GB RAM; GPU recommended).",
+          "install_url": "https://github.com/leejet/stable-diffusion.cpp"
         }
       ],
       "settings": [
@@ -263,6 +274,19 @@
             "id": "fetch_onnxruntime_lib",
             "label": "Download ONNX Runtime",
             "description": "Download the ONNX Runtime shared library for this platform into Shared Tools (or a chosen folder)."
+          }
+        },
+        {
+          "id": "sd_cli_path",
+          "kind": "file",
+          "label": "Local AI Engine (sd-cli)",
+          "description": "Optional custom path to stable-diffusion.cpp sd-cli binary for offline AI Prompt Editing.",
+          "placeholder": "sd-cli",
+          "default": "",
+          "action": {
+            "id": "fetch_sd_cli",
+            "label": "Download sd-cli Engine",
+            "description": "Download the stable-diffusion.cpp CLI binary into Shared Tools (or a chosen folder)."
           }
         },
         {

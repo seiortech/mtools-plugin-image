@@ -204,7 +204,10 @@ func (u *LiveUI) handleEditEventLocked(event pluginapi.UIEvent, session *plugina
 		default:
 			if strings.HasPrefix(event.Node, "edit.") || strings.HasPrefix(event.Node, "btn.edit_") ||
 				strings.HasPrefix(event.Node, "chk.edit_") || strings.HasPrefix(event.Node, "slider.edit_") ||
-				strings.HasPrefix(event.Node, "btn.inpaint_") {
+				strings.HasPrefix(event.Node, "btn.inpaint_") || strings.HasPrefix(event.Node, "btn.prompt_") ||
+				strings.HasPrefix(event.Node, "slider.prompt_") || strings.HasPrefix(event.Node, "prompt.") ||
+				strings.HasPrefix(event.Node, "profiles.") || strings.HasPrefix(event.Node, "btn.profiles_") ||
+				strings.HasPrefix(event.Node, "chk.profiles_") {
 				return true, false, -1
 			}
 		}
@@ -213,12 +216,14 @@ func (u *LiveUI) handleEditEventLocked(event pluginapi.UIEvent, session *plugina
 	if strings.HasPrefix(event.Node, "edit.tool.") {
 		tool := strings.TrimPrefix(event.Node, "edit.tool.")
 		switch tool {
-		case "eraser", "brush", "fill", "text", "callout", "redact", "shape", "clone", "adjust", "watermark":
+		case "eraser", "ai_prompt", "brush", "fill", "text", "callout", "redact", "shape", "clone", "adjust", "watermark":
 			u.editTool = tool
 			u.editEyedropper = false
 			u.editClonePicking = false
 			if tool == "eraser" {
 				u.refreshInpaintAIStatusLocked()
+			} else if tool == "ai_prompt" {
+				u.refreshLocalPromptStatusLocked()
 			}
 			return true, true, -1
 		}
@@ -885,6 +890,17 @@ func (u *LiveUI) handleEditEventLocked(event pluginapi.UIEvent, session *plugina
 				}
 				return true, true, -1
 
+			case "ai_prompt":
+				if !u.promptMaskMode || len(u.pendingPromptMaskStrokes) >= 256 {
+					return true, false, -1
+				}
+				u.pendingPromptMaskStrokes = append(u.pendingPromptMaskStrokes, imgproc.MaskStroke{
+					Points:       pts,
+					DiameterFrac: diamFrac,
+					Eraser:       u.editMaskEraser,
+				})
+				return true, true, -1
+
 			case "brush":
 				mode := u.editBrushMode
 				if mode == "" {
@@ -981,6 +997,10 @@ func (u *LiveUI) handleEditEventLocked(event pluginapi.UIEvent, session *plugina
 			}
 		}
 		return true, false, -1
+	}
+
+	if handled, r, d := u.handlePromptEventLocked(event, session); handled {
+		return true, r, d
 	}
 
 	return false, false, -1

@@ -439,6 +439,23 @@ func ListInstalledAIModels(sharedToolsDir, dataDir, customSeg, customInpaint, cu
 				add("ort", filepath.Join(dir, spec.primaryName))
 			}
 		}
+		add("sdcpp", filepath.Join(root, "models", "sdcpp", sdcliBinaryName()))
+		promptDir := filepath.Join(root, "models", "prompt")
+		if entries, err := os.ReadDir(promptDir); err == nil {
+			for _, ent := range entries {
+				if !ent.IsDir() {
+					continue
+				}
+				subDir := filepath.Join(promptDir, ent.Name())
+				if files, ferr := os.ReadDir(subDir); ferr == nil {
+					for _, f := range files {
+						if !f.IsDir() && !strings.HasSuffix(f.Name(), ".tmp") {
+							add("prompt", filepath.Join(subDir, f.Name()))
+						}
+					}
+				}
+			}
+		}
 	}
 	return out
 }

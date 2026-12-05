@@ -2,6 +2,7 @@ package imgproc
 
 import (
 	"context"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -274,5 +275,69 @@ func TestEditorCalloutVisibilityTextSyncAndCJKWrap(t *testing.T) {
 	})
 	if out2, err := ApplyEditStack(context.Background(), src, st, InpaintAISpec{}); err != nil || out2.Bounds().Dx() != 64 {
 		t.Fatalf("ApplyEditStack CJK text failed: err=%v", err)
+	}
+}
+
+func TestApplyEditStackAIPromptMaskAndUndo(t *testing.T) {
+	dir := t.TempDir()
+	src := makeTestNRGBA(32, 32, color.NRGBA{R: 20, G: 30, B: 40, A: 255})
+
+	// Generated result is solid bright green saved on disk
+	genPath := filepath.Join(dir, "prompt_result.png")
+	if err := os.WriteFile(genPath, makeTestPNGBytes(t, 32, 32, color.NRGBA{R: 10, G: 220, B: 10, A: 255}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var st EditStack
+	st.Push(EditOp{
+		ID:    "ai1",
+		Kind:  EditOpAIPrompt,
+		Label: "AI: green center",
+		AIPrompt: &AIPromptOp{
+			Prompt:     "green center",
+			ProfileID:  "preset:openai:gpt-image-1",
+			Provider:   "openai",
+			Model:      "gpt-image-1",
+			FeatherPx:  2,
+			ResultPath: genPath,
+			Strokes: []MaskStroke{
+				{
+					Points:       []PointNorm{{X: 0.5, Y: 0.5}},
+					DiameterFrac: 0.25,
+				},
+			},
+		},
+	})
+
+	out, err := ApplyEditStack(context.Background(), src, st, InpaintAISpec{})
+	if err != nil {
+		t.Fatalf("ApplyEditStack(EditOpAIPrompt): %v", err)
+	}
+	// Center pixel should be edited (high green)
+	if out.NRGBAAt(16, 16).G < 180 {
+		t.Fatalf("expected center pixel edited, got %+v", out.NRGBAAt(16, 16))
+	}
+	// Corner pixel (0,0) far from center stroke must remain untouched
+	if corner := out.NRGBAAt(0, 0); corner.R != 20 || corner.G != 30 || corner.B != 40 {
+		t.Fatalf("expected corner pixel untouched, got %+v", corner)
+	}
+
+	// Undo restores original pixels without re-running AI
+	if !st.Undo() {
+		t.Fatal("expected Undo to succeed")
+	}
+	undone, err := ApplyEditStack(context.Background(), src, st, InpaintAISpec{})
+	if err != nil {
+		t.Fatalf("ApplyEditStack after undo: %v", err)
+	}
+	if center := undone.NRGBAAt(16, 16); center.R != 20 || center.G != 30 || center.B != 40 {
+		t.Fatalf("expected center pixel restored after undo, got %+v", center)
+	}
+
+	// Missing cached result returns ErrMissingAIResult
+	_ = st.Redo()
+	_ = os.Remove(genPath)
+	if _, err := ApplyEditStack(context.Background(), src, st, InpaintAISpec{}); !errors.Is(err, ErrMissingAIResult) {
+		t.Fatalf("expected ErrMissingAIResult when file deleted, got %v", err)
 	}
 }

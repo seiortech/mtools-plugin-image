@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"strings"
 
 	"github.com/disintegration/imaging"
 )
@@ -278,6 +279,25 @@ func ApplyEditStack(ctx context.Context, src image.Image, stack EditStack, aiSpe
 			if op.Callout != nil {
 				applyCalloutOp(dst, *op.Callout)
 			}
+
+		case EditOpAIPrompt:
+			if op.AIPrompt == nil || strings.TrimSpace(op.AIPrompt.ResultPath) == "" {
+				continue
+			}
+			decoded, _, derr := DecodeImage(op.AIPrompt.ResultPath, 0, 0)
+			if derr != nil {
+				return nil, fmt.Errorf("%w: %v", ErrMissingAIResult, derr)
+			}
+			var mask []uint8
+			if len(op.AIPrompt.Strokes) > 0 {
+				w, h := dst.Bounds().Dx(), dst.Bounds().Dy()
+				mask = BuildMaskFromStrokes(w, h, op.AIPrompt.Strokes, op.AIPrompt.AutoFillLoops, 2)
+			}
+			feather := op.AIPrompt.FeatherPx
+			if feather < 0 {
+				feather = 0
+			}
+			dst = CompositePromptResult(dst, decoded, mask, feather)
 		}
 	}
 

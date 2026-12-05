@@ -17,7 +17,8 @@ func (u *LiveUI) buildEditStageLocked() pluginapi.UINode {
 		icon  string
 		label string
 	}{
-		{"eraser", "wand", u.t("edit.tool_eraser")},
+		{"eraser", "eraser", u.t("edit.tool_eraser")},
+		{"ai_prompt", "wand", u.t("edit.tool_ai_prompt")},
 		{"brush", "brush", u.t("edit.tool_brush")},
 		{"fill", "bucket", u.t("edit.tool_fill")},
 		{"text", "type", u.t("edit.tool_text")},
@@ -118,25 +119,47 @@ func (u *LiveUI) buildEditStageLocked() pluginapi.UINode {
 		})
 	}
 
-	// Render pending Object Eraser strokes with downsampling to stay well within MaxUICanvasOps.
-	for _, st := range u.pendingMaskStrokes {
-		if len(st.Points) == 0 {
-			continue
+	// Render pending Object Eraser or AI Prompt strokes with downsampling to stay well within MaxUICanvasOps.
+	if u.editTool == "ai_prompt" && u.promptMaskMode {
+		for _, st := range u.pendingPromptMaskStrokes {
+			if len(st.Points) == 0 {
+				continue
+			}
+			pts := downsampleNormPoints(st.Points, float64(aw), float64(ah), 128)
+			if len(pts) < 4 {
+				pts = append(pts, pts[0]+0.5, pts[1]+0.5)
+			}
+			col := "#4A5D4588"
+			if st.Eraser {
+				col = "#F7F9F3AA"
+			}
+			ops = append(ops, pluginapi.UICanvasOp{
+				Kind:   "stroke_path",
+				Color:  col,
+				Width:  clampFloat(st.DiameterFrac*float64(min(aw, ah)), 2.0, 256.0),
+				Points: pts,
+			})
 		}
-		pts := downsampleNormPoints(st.Points, float64(aw), float64(ah), 128)
-		if len(pts) < 4 {
-			pts = append(pts, pts[0]+0.5, pts[1]+0.5)
+	} else {
+		for _, st := range u.pendingMaskStrokes {
+			if len(st.Points) == 0 {
+				continue
+			}
+			pts := downsampleNormPoints(st.Points, float64(aw), float64(ah), 128)
+			if len(pts) < 4 {
+				pts = append(pts, pts[0]+0.5, pts[1]+0.5)
+			}
+			col := "#C8282888"
+			if st.Eraser {
+				col = "#F7F9F3AA"
+			}
+			ops = append(ops, pluginapi.UICanvasOp{
+				Kind:   "stroke_path",
+				Color:  col,
+				Width:  clampFloat(st.DiameterFrac*float64(min(aw, ah)), 2.0, 256.0),
+				Points: pts,
+			})
 		}
-		col := "#C8282888"
-		if st.Eraser {
-			col = "#F7F9F3AA"
-		}
-		ops = append(ops, pluginapi.UICanvasOp{
-			Kind:   "stroke_path",
-			Color:  col,
-			Width:  clampFloat(st.DiameterFrac*float64(min(aw, ah)), 2.0, 256.0),
-			Points: pts,
-		})
 	}
 
 	// Render clone source crosshair when Clone Stamp is active.
@@ -362,6 +385,15 @@ func (u *LiveUI) editCanvasInteractionProps(aw, ah int) (interactive, clickable 
 			col = "#F7F9F3AA"
 		}
 		return true, false, "stroke", col, brushW
+	case "ai_prompt":
+		if !u.promptMaskMode {
+			return false, false, "", "", 0
+		}
+		col := "#4A5D4588"
+		if u.editMaskEraser {
+			col = "#F7F9F3AA"
+		}
+		return true, false, "stroke", col, brushW
 	case "brush":
 		if u.editBrushMode == imgproc.BrushEraseAlpha || u.editBrushMode == imgproc.BrushEraseRestore {
 			return true, false, "stroke", "#F7F9F3AA", brushW
@@ -404,6 +436,9 @@ func (u *LiveUI) buildEditControlsLocked() []pluginapi.UINode {
 	var nodes []pluginapi.UINode
 
 	switch u.editTool {
+	case "ai_prompt":
+		nodes = append(nodes, u.buildAIPromptControlsLocked()...)
+
 	case "eraser":
 		nodes = append(nodes,
 			liveNode("edit.inpaint_engine", pluginapi.UINodeSelect, pluginapi.UISelectProps{
