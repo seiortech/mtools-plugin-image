@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <path id="wing" d="M 64 124 L 24 94 Q 28 112 32 120 L 12 136 Q 28 136 38 144 L 26 168 Q 46 154 58 158 L 66 164 Z" />
+    <path id="ear" d="M 66 108 C 60 86, 54 66, 52 46 C 52 42, 56 41, 59 43 C 76 52, 90 70, 96 90 Z" />
+    <path id="earin" d="M 68 94 C 64 80, 60 68, 59 56 C 72 64, 82 76, 87 88 Z" />
+  </defs>
+  <g transform="translate(0 8)">
+    <!-- creature, slightly tilted -->
+    <g transform="rotate(-4 108 150)">
+      <!-- wings -->
+      <g fill="#64ffda" fill-opacity="0.28" stroke="#64ffda" stroke-width="5" stroke-linejoin="round">
+        <use href="#wing" />
+        <use href="#wing" transform="translate(216 0) scale(-1 1)" />
+      </g>
+
+      <!-- feet -->
+      <g fill="#64ffda" stroke="#0a192f" stroke-width="5">
+        <ellipse cx="86" cy="196" rx="15" ry="9" />
+        <ellipse cx="130" cy="196" rx="15" ry="9" />
+      </g>
+
+      <!-- ears -->
+      <g fill="#64ffda" stroke="#0a192f" stroke-width="5" stroke-linejoin="round">
+        <use href="#ear" />
+        <use href="#ear" transform="translate(216 0) scale(-1 1)" />
+      </g>
+      <g fill="#0a192f">
+        <use href="#earin" />
+        <use href="#earin" transform="translate(216 0) scale(-1 1)" />
+      </g>
+
+      <!-- waving arm (behind body edge) -->
+      <g fill="none" stroke-linecap="round">
+        <path d="M 66 150 Q 44 146 38 122" stroke="#0a192f" stroke-width="16" />
+        <path d="M 66 150 Q 44 146 38 122" stroke="#64ffda" stroke-width="6" />
+      </g>
+
+      <!-- body -->
+      <path d="M 58 140 C 58 100, 84 86, 108 86 C 132 86, 158 100, 158 140 C 158 174, 136 194, 108 194 C 80 194, 58 174, 58 140 Z" fill="#64ffda" stroke="#0a192f" stroke-width="5" stroke-linejoin="round" />
+
+      <!-- brow -->
+      <path d="M 112 100 Q 126 91 140 99" fill="none" stroke="#0a192f" stroke-width="5" stroke-linecap="round" />
+
+      <!-- big lens eye -->
+      <circle cx="108" cy="135" r="25" fill="#0a192f" />
+      <circle cx="108" cy="135" r="18" fill="#64ffda" />
+      <circle cx="108" cy="135" r="11" fill="#0a192f" />
+      <circle cx="103" cy="130" r="4" fill="#64ffda" />
+      <circle cx="113" cy="141" r="1.8" fill="#64ffda" />
+
+      <!-- mouth with two fangs -->
+      <path d="M 88 168 Q 108 192 128 168 Z" fill="#0a192f" stroke="#0a192f" stroke-width="3" stroke-linejoin="round" />
+      <path d="M 94 169 L 99 177 L 104 169 Z M 112 169 L 117 177 L 122 169 Z" fill="#64ffda" />
+
+      <!-- waving hand -->
+      <g fill="#64ffda" stroke="#0a192f" stroke-width="4.5" stroke-linejoin="round">
+        <ellipse cx="29" cy="104" rx="4" ry="6.5" transform="rotate(-20 29 104)" />
+        <ellipse cx="38" cy="100" rx="4" ry="6.5" />
+        <ellipse cx="47" cy="104" rx="4" ry="6.5" transform="rotate(20 47 104)" />
+        <circle cx="38" cy="116" r="10" />
+      </g>
+
+      <!-- arm reaching to the photo -->
+      <g fill="none" stroke-linecap="round">
+        <path d="M 152 154 Q 166 160 176 174" stroke="#0a192f" stroke-width="16" />
+        <path d="M 152 154 Q 166 160 176 174" stroke="#64ffda" stroke-width="6" />
+      </g>
+    </g>
+
+    <!-- photo frame -->
+    <g transform="rotate(8 205 163)">
+      <rect x="172" y="136" width="66" height="54" rx="9" fill="#64ffda" stroke="#0a192f" stroke-width="5" stroke-linejoin="round" />
+      <rect x="179" y="143" width="52" height="40" rx="4" fill="#0a192f" />
+      <circle cx="195" cy="156" r="5.5" fill="#64ffda" />
+      <path d="M 179 183 L 197 163 L 207 174 L 215 166 L 231 183 Z" fill="#64ffda" stroke="#64ffda" stroke-width="2" stroke-linejoin="round" />
+    </g>
+
+    <!-- hand holding the frame -->
+    <g fill="#64ffda" stroke="#0a192f" stroke-width="4.5" stroke-linejoin="round">
+      <circle cx="176" cy="178" r="10" />
+      <ellipse cx="183" cy="170" rx="4.5" ry="5.5" />
+    </g>
+  </g>
+</svg>
