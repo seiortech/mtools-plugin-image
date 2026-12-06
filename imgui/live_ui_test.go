@@ -1154,3 +1154,152 @@ func TestLiveUIRedesignedProfilesModalAndCustomCloudflare(t *testing.T) {
 		t.Fatalf("expected active saved Cloudflare profile, got ok=%v %+v", ok, saved)
 	}
 }
+
+func TestLiveUIFullscreenNonBlockingAndSidebarDisclosures(t *testing.T) {
+	dir := t.TempDir()
+	imgPath := writeTinyPNG(t, dir, "sample.png")
+
+	live, err := NewLiveUI(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = live.Close(context.Background()) })
+
+	_, err = live.OpenWithFiles(context.Background(), pluginapi.UIOpenParams{
+		Tool: "image",
+		Lang: "en",
+		Settings: map[string]string{
+			pluginapi.SettingPluginDataDir: dir,
+		},
+	}, []string{imgPath}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Open fullscreen -> verify Blocking=false, Escape shortcut in fullscreen.controls, and UIEventClose closes it.
+	if err := live.Event(context.Background(), pluginapi.UIEvent{Rev: 1, Node: "btn.fullscreen_both", Kind: pluginapi.UIEventClick}, nil); err != nil {
+		t.Fatal(err)
+	}
+	live.mu.Lock()
+	tree := live.buildTreeLocked()
+	live.mu.Unlock()
+	if err := tree.Validate(); err != nil {
+		t.Fatalf("fullscreen tree.Validate failed: %v", err)
+	}
+	fsDlg := findTestNode(tree.Root, "fullscreen.dialog")
+	if fsDlg == nil {
+		t.Fatal("expected fullscreen.dialog")
+	}
+	fsProps, err := pluginapi.DecodeProps[pluginapi.UIDialogProps](*fsDlg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fsProps.Blocking {
+		t.Fatal("expected fullscreen.dialog Blocking=false so Close, Escape, and click outside work")
+	}
+	if err := live.Event(context.Background(), pluginapi.UIEvent{Rev: 2, Node: "fullscreen.controls", Kind: pluginapi.UIEventShortcut, Value: "Escape"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	live.mu.Lock()
+	if live.fullscreenOpen {
+		live.mu.Unlock()
+		t.Fatal("expected Escape on fullscreen.controls to close fullscreen")
+	}
+	live.mu.Unlock()
+
+	if err := live.Event(context.Background(), pluginapi.UIEvent{Rev: 3, Node: "btn.fullscreen_both", Kind: pluginapi.UIEventClick}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := live.Event(context.Background(), pluginapi.UIEvent{Rev: 4, Node: "fullscreen.dialog", Kind: pluginapi.UIEventClose}, nil); err != nil {
+		t.Fatal(err)
+	}
+	live.mu.Lock()
+	if live.fullscreenOpen {
+		live.mu.Unlock()
+		t.Fatal("expected UIEventClose on fullscreen.dialog to close fullscreen")
+	}
+	live.mu.Unlock()
+
+	// 2. Collapsible queue and per-tab Advanced toggles validate cleanly in both states.
+	for i, toggleID := range []string{
+		"btn.queue_toggle",
+		"btn.compress_adv_toggle",
+		"btn.strip_adv_toggle",
+		"btn.bg_adv_toggle",
+		"btn.local_reqs_toggle",
+	} {
+		if err := live.Event(context.Background(), pluginapi.UIEvent{Rev: uint64(5 + i), Node: toggleID, Kind: pluginapi.UIEventClick}, nil); err != nil {
+			t.Fatalf("toggle %s: %v", toggleID, err)
+		}
+	}
+	for _, tab := range []string{"compress", "resize_crop", "strip_exif", "remove_bg", "edit"} {
+		if err := live.Event(context.Background(), pluginapi.UIEvent{Rev: 12, Node: "tab.mode", Kind: pluginapi.UIEventChange, Value: tab}, nil); err != nil {
+			t.Fatalf("tab %s: %v", tab, err)
+		}
+		live.mu.Lock()
+		tTree := live.buildTreeLocked()
+		live.mu.Unlock()
+		if err := tTree.Validate(); err != nil {
+			t.Fatalf("tab %s tree.Validate failed: %v", tab, err)
+		}
+	}
+
+	// 3. Local warning dialog is non-blocking (Blocking=false).
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 13, Node: "edit.tool.ai_prompt", Kind: pluginapi.UIEventClick}, nil)
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 14, Node: "edit.prompt_profile", Kind: pluginapi.UIEventChange, Value: "preset:local:sd15-inpaint"}, nil)
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 15, Node: "btn.prompt_dl_local", Kind: pluginapi.UIEventClick}, nil)
+	live.mu.Lock()
+	warnTree := live.buildTreeLocked()
+	live.mu.Unlock()
+	if err := warnTree.Validate(); err != nil {
+		t.Fatalf("local warn tree.Validate failed: %v", err)
+	}
+	warnDlg := findTestNode(warnTree.Root, "prompt.local_warn_dialog")
+	if warnDlg == nil {
+		t.Fatal("expected prompt.local_warn_dialog")
+	}
+	warnProps, err := pluginapi.DecodeProps[pluginapi.UIDialogProps](*warnDlg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if warnProps.Blocking {
+		t.Fatal("expected prompt.local_warn_dialog Blocking=false")
+	}
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 16, Node: "prompt.local_warn_dialog", Kind: pluginapi.UIEventClose}, nil)
+
+	// 4. Custom API list vs form separation when a custom profile exists.
+	store := live.ensureAIProfileStoreLocked()
+	if err := store.UpsertCustom(imgproc.AIModelProfile{
+		ID:       "custom:test-1",
+		Name:     "Existing Custom",
+		Mode:     "api",
+		Provider: imgproc.AIProviderOpenAICompat,
+		BaseURL:  "https://example.com/v1",
+		Model:    "test-model",
+		APIKey:   "sk-test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 17, Node: "btn.prompt_profiles", Kind: pluginapi.UIEventClick}, nil)
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 18, Node: "profiles.tabs", Kind: pluginapi.UIEventChange, Value: "custom"}, nil)
+	live.mu.Lock()
+	listTree := live.buildTreeLocked()
+	live.mu.Unlock()
+	if findTestNode(listTree.Root, "profiles.custom_list") == nil || findTestNode(listTree.Root, "profiles.custom_form") != nil {
+		t.Fatal("expected Custom API tab to show list only when custom profiles exist")
+	}
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 19, Node: "btn.profiles_new_api", Kind: pluginapi.UIEventClick}, nil)
+	live.mu.Lock()
+	formTree := live.buildTreeLocked()
+	live.mu.Unlock()
+	if findTestNode(formTree.Root, "profiles.custom_form") == nil || findTestNode(formTree.Root, "btn.profiles_custom_back") == nil {
+		t.Fatal("expected Custom API form with Back button after clicking + New Custom API")
+	}
+	_ = live.Event(context.Background(), pluginapi.UIEvent{Rev: 20, Node: "btn.profiles_custom_back", Kind: pluginapi.UIEventClick}, nil)
+	live.mu.Lock()
+	backTree := live.buildTreeLocked()
+	live.mu.Unlock()
+	if findTestNode(backTree.Root, "profiles.custom_list") == nil {
+		t.Fatal("expected Back button to return to Custom API list")
+	}
+}

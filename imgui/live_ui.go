@@ -299,6 +299,14 @@ type LiveUI struct {
 	fsAfterW             float64
 	fsAfterH             float64
 
+	// Sidebar & modal disclosure state
+	queueExpanded          bool
+	compressShowAdvanced   bool
+	bgShowAdvanced         bool
+	stripShowAdvanced      bool
+	localReqsExpanded      bool
+	profilesCustomFormOpen bool
+
 	// Bounded preview bitmap LRU and managed on-disk asset filenames
 	previewLRU       *previewLRU
 	beforeAssets     *diskAssetLRU
@@ -1168,7 +1176,7 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 				u.setFullscreenModeLocked("after")
 			case "3":
 				u.setFullscreenModeLocked("before")
-			case "f", "F":
+			case "f", "F", "Escape":
 				u.fullscreenOpen = false
 			default:
 				shouldRender = false
@@ -1257,6 +1265,21 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 			u.stageW = max(360, u.viewportW-railW-48)
 			u.recalcPreviewDisplayBoundsLocked()
 		}
+
+	case "btn.queue_toggle":
+		u.queueExpanded = !u.queueExpanded
+
+	case "btn.compress_adv_toggle":
+		u.compressShowAdvanced = !u.compressShowAdvanced
+
+	case "btn.bg_adv_toggle":
+		u.bgShowAdvanced = !u.bgShowAdvanced
+
+	case "btn.strip_adv_toggle":
+		u.stripShowAdvanced = !u.stripShowAdvanced
+
+	case "btn.local_reqs_toggle":
+		u.localReqsExpanded = !u.localReqsExpanded
 
 	case "tab.mode":
 		switch event.Value {
@@ -2235,6 +2258,7 @@ func (u *LiveUI) removeItemAtLocked(idx int) (bool, []string) {
 }
 
 func (u *LiveUI) addPathsLocked(paths []string) {
+	prevCount := len(u.items)
 	seen := make(map[string]struct{}, len(u.items))
 	for _, it := range u.items {
 		seen[caseFoldPath(it.Path)] = struct{}{}
@@ -2254,6 +2278,9 @@ func (u *LiveUI) addPathsLocked(paths []string) {
 		if u.outDir == "" {
 			u.outDir = filepath.Join(filepath.Dir(p), "mtools-image-out")
 		}
+	}
+	if prevCount < 2 && len(u.items) >= 2 {
+		u.queueExpanded = true
 	}
 	if u.selectedIdx >= len(u.items) {
 		u.selectedIdx = max(0, len(u.items)-1)

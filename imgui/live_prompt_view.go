@@ -87,11 +87,6 @@ func (u *LiveUI) buildAIPromptControlsLocked() []pluginapi.UINode {
 				Variant:  "secondary",
 				Disabled: u.promptRunning || u.promptDownloading,
 			}),
-			liveNode("btn.prompt_add_custom", pluginapi.UINodeButton, pluginapi.UIButtonProps{
-				Label:    u.t("prompt.add_custom"),
-				Variant:  "ghost",
-				Disabled: u.promptRunning || u.promptDownloading,
-			}),
 		),
 	)
 
@@ -362,42 +357,54 @@ func (u *LiveUI) buildLocalRequirementsCardLocked(p imgproc.AIModelProfile) plug
 		diskStr = fmt.Sprintf("%.1f GB", float64(rep.Hardware.FreeDiskBytes)/(1024*1024*1024))
 	}
 
-	children := []pluginapi.UINode{
-		liveNode("prompt.local_warn_hdr", pluginapi.UINodeText, pluginapi.UITextProps{
-			Text:       u.t("local_warn.inline_title"),
-			FontSize:   12,
-			FontWeight: 700,
-			Variant:    statusVariant,
-		}),
-		liveNode("prompt.local_warn_msg", pluginapi.UINodeText, pluginapi.UITextProps{
-			Text:     u.t("local_warn.inline_body"),
-			FontSize: 12,
-		}),
-		liveNode("prompt.local_min", pluginapi.UINodeText, pluginapi.UITextProps{
-			Text:     safeUIText(fmt.Sprintf("Minimum: %d GB RAM · %s · %d GB disk", reqs.Minimum.RAMGB, reqs.Minimum.GPU, reqs.Minimum.DiskGB), 200),
-			FontSize: 11,
-			Variant:  "muted",
-		}),
-		liveNode("prompt.local_rec", pluginapi.UINodeText, pluginapi.UITextProps{
-			Text:     safeUIText(fmt.Sprintf("Recommended: %d GB RAM · %s · %d GB disk (%s)", reqs.Recommended.RAMGB, reqs.Recommended.GPU, reqs.Recommended.DiskGB, reqs.Recommended.EstTime), 200),
-			FontSize: 11,
-			Variant:  "muted",
-		}),
-		liveNode("prompt.local_dev", pluginapi.UINodeText, pluginapi.UITextProps{
-			Text:        safeUIText(fmt.Sprintf("This device: %s RAM · %s free disk — %s", ramStr, diskStr, statusLabel), 200),
-			FontSize:    11,
-			FontWeight:  600,
-			Variant:     statusVariant,
-			TabularNums: true,
-		}),
+	toggleLbl := u.t("local_warn.details_show")
+	if u.localReqsExpanded {
+		toggleLbl = u.t("local_warn.details_hide")
 	}
-	if reqs.DownloadSizeGB > 0 && (!u.sdCLIFound || !u.localModelReady) {
-		children = append(children, liveNode("prompt.local_dl_sz", pluginapi.UINodeText, pluginapi.UITextProps{
-			Text:        safeUIText(fmt.Sprintf("Download size: ~%.1f GB", reqs.DownloadSizeGB), 120),
-			FontSize:    11,
-			Variant:     "muted",
-			TabularNums: true,
-		}))
+
+	children := []pluginapi.UINode{
+		liveNode("prompt.local_summary_row", pluginapi.UINodeRow, pluginapi.UIContainerProps{
+			Gap:     6,
+			Justify: "between",
+			Align:   "center",
+		},
+			liveNode("prompt.local_dev", pluginapi.UINodeText, pluginapi.UITextProps{
+				Text:        safeUIText(fmt.Sprintf("%s RAM · %s free — %s", ramStr, diskStr, statusLabel), 200),
+				FontSize:    11,
+				FontWeight:  600,
+				Variant:     statusVariant,
+				TabularNums: true,
+				Grow:        true,
+			}),
+			liveNode("btn.local_reqs_toggle", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+				Label:    toggleLbl,
+				Variant:  "ghost",
+				Height:   28,
+				Selected: u.localReqsExpanded,
+			}),
+		),
+	}
+	if u.localReqsExpanded {
+		children = append(children,
+			liveNode("prompt.local_min", pluginapi.UINodeText, pluginapi.UITextProps{
+				Text:     safeUIText(fmt.Sprintf("Min: %d GB RAM · %s · %d GB disk", reqs.Minimum.RAMGB, reqs.Minimum.GPU, reqs.Minimum.DiskGB), 200),
+				FontSize: 11,
+				Variant:  "muted",
+			}),
+			liveNode("prompt.local_rec", pluginapi.UINodeText, pluginapi.UITextProps{
+				Text:     safeUIText(fmt.Sprintf("Rec: %d GB RAM · %s · %d GB disk (%s)", reqs.Recommended.RAMGB, reqs.Recommended.GPU, reqs.Recommended.DiskGB, reqs.Recommended.EstTime), 200),
+				FontSize: 11,
+				Variant:  "muted",
+			}),
+		)
+		if reqs.DownloadSizeGB > 0 && (!u.sdCLIFound || !u.localModelReady) {
+			children = append(children, liveNode("prompt.local_dl_sz", pluginapi.UINodeText, pluginapi.UITextProps{
+				Text:        safeUIText(fmt.Sprintf("Download: ~%.1f GB", reqs.DownloadSizeGB), 120),
+				FontSize:    11,
+				Variant:     "muted",
+				TabularNums: true,
+			}))
+		}
 	}
 	if rep.DiskBlockedForDownload {
 		children = append(children, liveNode("prompt.local_disk_err", pluginapi.UINodeText, pluginapi.UITextProps{
@@ -408,9 +415,9 @@ func (u *LiveUI) buildLocalRequirementsCardLocked(p imgproc.AIModelProfile) plug
 	}
 	return liveNode("prompt.local_reqs_card", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
 		Gap:         4,
-		Padding:     10,
+		Padding:     8,
 		Surface:     "paper",
-		BorderSides: [4]int{0, 0, 2, 4},
+		BorderSides: [4]int{0, 0, 1, 3},
 		BorderToken: borderTok,
 	}, children...)
 }
@@ -475,10 +482,10 @@ func (u *LiveUI) buildLocalWarningDialogLocked() pluginapi.UINode {
 		Title:       u.t("local_warn.modal_title"),
 		Subtitle:    safeUIText(p.Name, 120),
 		Open:        true,
-		Blocking:    true,
-		Width:       560,
-		BorderWidth: 4,
-		Shadow:      [2]int{8, 8},
+		Blocking:    false,
+		Width:       520,
+		BorderWidth: 3,
+		Shadow:      [2]int{6, 6},
 		Padding:     16,
 	}, body...)
 }
@@ -527,13 +534,16 @@ func (u *LiveUI) buildAIProfilesDialogLocked() pluginapi.UINode {
 		MaxHeight: 460,
 	}, bodyNodes...))
 
+	customCount := u.countCustomAPIProfilesLocked()
+	showCustomForm := tab == "custom" && (customCount == 0 || u.profilesCustomFormOpen)
+
 	footer := []pluginapi.UINode{
 		liveNode("btn.profiles_close", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 			Label:   u.t("profiles.close"),
 			Variant: "secondary",
 		}),
 	}
-	if tab == "custom" || tab == "local" {
+	if showCustomForm || tab == "local" {
 		if !u.profileDraft.BuiltIn && u.profileEditID != "" {
 			footer = append(footer, liveNode("btn.profiles_delete", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 				Label:   u.t("profiles.delete"),
@@ -678,8 +688,8 @@ func (u *LiveUI) buildPresetsTabLocked(profiles []imgproc.AIModelProfile) []plug
 			Gap:         8,
 			Padding:     12,
 			Surface:     "paper",
-			BorderSize:  2,
-			BorderToken: "ink",
+			BorderSides: [4]int{0, 0, 1, 0},
+			BorderToken: "quiet",
 		}, cardNodes...)
 	}
 
@@ -710,11 +720,6 @@ func (u *LiveUI) buildPresetsTabLocked(profiles []imgproc.AIModelProfile) []plug
 			"btn.profiles_save_gemini_key",
 			"btn.profiles_clear_gemini_key",
 		),
-		liveNode("profiles.shared_note", pluginapi.UINodeText, pluginapi.UITextProps{
-			Text:     u.t("profiles.shared_key_note"),
-			FontSize: 12,
-			Variant:  "muted",
-		}),
 	}
 }
 
@@ -726,32 +731,26 @@ func (u *LiveUI) buildCustomAPITabLocked(profiles []imgproc.AIModelProfile) []pl
 		}
 	}
 
-	nodes := []pluginapi.UINode{
-		liveNode("profiles.custom_hdr", pluginapi.UINodeRow, pluginapi.UIContainerProps{
-			Gap:     8,
-			Justify: "between",
-			Align:   "center",
-			Wrap:    true,
-		},
-			liveNode("profiles.custom_list_title", pluginapi.UINodeText, pluginapi.UITextProps{
-				Text:       u.t("profiles.saved_custom"),
-				FontSize:   13,
-				FontWeight: 700,
-			}),
-			liveNode("btn.profiles_new_api", pluginapi.UINodeButton, pluginapi.UIButtonProps{
-				Label:   u.t("profiles.new_api"),
-				Variant: "secondary",
-			}),
-		),
-	}
-
-	if len(customProfiles) == 0 {
-		nodes = append(nodes, liveNode("profiles.custom_empty", pluginapi.UINodeText, pluginapi.UITextProps{
-			Text:     u.t("profiles.custom_empty"),
-			FontSize: 12,
-			Variant:  "muted",
-		}))
-	} else {
+	showForm := len(customProfiles) == 0 || u.profilesCustomFormOpen
+	if !showForm {
+		nodes := []pluginapi.UINode{
+			liveNode("profiles.custom_hdr", pluginapi.UINodeRow, pluginapi.UIContainerProps{
+				Gap:     8,
+				Justify: "between",
+				Align:   "center",
+				Wrap:    true,
+			},
+				liveNode("profiles.custom_list_title", pluginapi.UINodeText, pluginapi.UITextProps{
+					Text:       u.t("profiles.saved_custom"),
+					FontSize:   13,
+					FontWeight: 700,
+				}),
+				liveNode("btn.profiles_new_api", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+					Label:   u.t("profiles.new_api"),
+					Variant: "primary",
+				}),
+			),
+		}
 		var rows []pluginapi.UINode
 		for i, cp := range customProfiles {
 			host := cp.BaseURL
@@ -768,12 +767,13 @@ func (u *LiveUI) buildCustomAPITabLocked(profiles []imgproc.AIModelProfile) []pl
 			}
 			rows = append(rows, liveNode(fmt.Sprintf("profiles.custom_row.%d", i), pluginapi.UINodeRow, pluginapi.UIContainerProps{
 				Gap:         8,
-				Padding:     8,
+				PaddingV:    6,
+				PaddingH:    8,
 				Justify:     "between",
 				Align:       "center",
 				Wrap:        true,
 				Surface:     "paper",
-				BorderSize:  1,
+				BorderSides: [4]int{0, 0, 1, 0},
 				BorderToken: rowBorder,
 			},
 				liveNode(fmt.Sprintf("profiles.custom_info.%d", i), pluginapi.UINodeColumn, pluginapi.UIContainerProps{
@@ -791,7 +791,7 @@ func (u *LiveUI) buildCustomAPITabLocked(profiles []imgproc.AIModelProfile) []pl
 						Variant:  "muted",
 					}),
 				),
-				liveNode(fmt.Sprintf("profiles.custom_acts.%d", i), pluginapi.UINodeRow, pluginapi.UIContainerProps{Gap: 6},
+				liveNode(fmt.Sprintf("profiles.custom_acts.%d", i), pluginapi.UINodeRow, pluginapi.UIContainerProps{Gap: 4},
 					func() pluginapi.UINode {
 						id := fmt.Sprintf("btn.profiles_use.%d", i)
 						u.profileBtnTargets[id] = cp.ID
@@ -813,14 +813,20 @@ func (u *LiveUI) buildCustomAPITabLocked(profiles []imgproc.AIModelProfile) []pl
 						id := fmt.Sprintf("btn.profiles_del_custom.%d", i)
 						u.profileBtnTargets[id] = cp.ID
 						return liveNode(id, pluginapi.UINodeButton, pluginapi.UIButtonProps{
-							Label:   u.t("profiles.delete"),
-							Variant: "danger",
+							Label:    u.t("profiles.delete"),
+							Icon:     "close",
+							IconOnly: true,
+							Variant:  "ghost",
+							Width:    32,
+							Height:   32,
+							Tooltip:  u.t("profiles.delete"),
 						})
 					}(),
 				),
 			))
 		}
-		nodes = append(nodes, liveNode("profiles.custom_list", pluginapi.UINodeColumn, pluginapi.UIContainerProps{Gap: 6}, rows...))
+		nodes = append(nodes, liveNode("profiles.custom_list", pluginapi.UINodeColumn, pluginapi.UIContainerProps{Gap: 4}, rows...))
+		return nodes
 	}
 
 	d := u.profileDraft
@@ -848,12 +854,30 @@ func (u *LiveUI) buildCustomAPITabLocked(profiles []imgproc.AIModelProfile) []pl
 		modelPlaceholder = "gemini-2.5-flash-image"
 	}
 
-	formNodes := []pluginapi.UINode{
+	hdrNodes := []pluginapi.UINode{
 		liveNode("profiles.custom_form_title", pluginapi.UINodeText, pluginapi.UITextProps{
 			Text:       safeUIText(formTitle, 100),
 			FontSize:   14,
 			FontWeight: 700,
+			Grow:       true,
 		}),
+	}
+	if len(customProfiles) > 0 {
+		hdrNodes = append([]pluginapi.UINode{
+			liveNode("btn.profiles_custom_back", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+				Label:   u.t("profiles.back"),
+				Icon:    "chevron-left",
+				Variant: "ghost",
+				Height:  32,
+			}),
+		}, hdrNodes...)
+	}
+
+	formNodes := []pluginapi.UINode{
+		liveNode("profiles.custom_form_hdr", pluginapi.UINodeRow, pluginapi.UIContainerProps{
+			Gap:   8,
+			Align: "center",
+		}, hdrNodes...),
 		liveNode("profiles.name_lbl", pluginapi.UINodeText, pluginapi.UITextProps{
 			Text:     u.t("profiles.name_label"),
 			FontSize: 11,
@@ -866,6 +890,7 @@ func (u *LiveUI) buildCustomAPITabLocked(profiles []imgproc.AIModelProfile) []pl
 		liveNode("profiles.provider", pluginapi.UINodeSelect, pluginapi.UISelectProps{
 			Label: u.t("profiles.provider_label"),
 			Value: string(d.Provider),
+			Style: "dropdown",
 			Options: []pluginapi.SurfaceOption{
 				{Value: string(imgproc.AIProviderOpenAICompat), Label: "OpenAI-Compatible"},
 				{Value: string(imgproc.AIProviderCloudflare), Label: "Cloudflare Workers AI"},
@@ -925,15 +950,15 @@ func (u *LiveUI) buildCustomAPITabLocked(profiles []imgproc.AIModelProfile) []pl
 		}),
 	)
 
-	nodes = append(nodes, liveNode("profiles.custom_form", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
-		Gap:         8,
-		Padding:     12,
-		Surface:     "paper",
-		BorderSize:  2,
-		BorderToken: "ink",
-	}, formNodes...))
-
-	return nodes
+	return []pluginapi.UINode{
+		liveNode("profiles.custom_form", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
+			Gap:         8,
+			Padding:     12,
+			Surface:     "paper",
+			BorderSides: [4]int{0, 0, 1, 0},
+			BorderToken: "quiet",
+		}, formNodes...),
+	}
 }
 
 func (u *LiveUI) buildLocalTabLocked(profiles []imgproc.AIModelProfile) []pluginapi.UINode {

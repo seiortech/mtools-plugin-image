@@ -152,32 +152,34 @@ func (u *LiveUI) buildTopBarLocked() pluginapi.UINode {
 			},
 		}),
 	)
-	if u.lastOutPath != "" && !u.running && filepath.IsAbs(u.lastOutPath) && len(u.lastOutPath) <= 1024 {
-		rightControls = append(rightControls,
-			liveNode("btn.reveal", pluginapi.UINodeButton, pluginapi.UIButtonProps{
-				Label:       u.t("action.reveal"),
-				Variant:     "ghost",
-				ShellAction: "reveal",
-				ShellPath:   safeUIText(u.lastOutPath, 1024),
-			}),
-		)
-	}
-	if u.running {
-		rightControls = append(rightControls,
-			liveNode("btn.cancel", pluginapi.UINodeButton, pluginapi.UIButtonProps{
-				Label:   u.t("action.cancel"),
-				Variant: "danger",
-				Icon:    "close",
-			}),
-		)
-	} else {
-		rightControls = append(rightControls,
-			liveNode("btn.run", pluginapi.UINodeButton, pluginapi.UIButtonProps{
-				Label:    u.t("action.run"),
-				Variant:  "primary",
-				Disabled: len(u.items) == 0,
-			}),
-		)
+	if u.railCollapsed {
+		if u.lastOutPath != "" && !u.running && filepath.IsAbs(u.lastOutPath) && len(u.lastOutPath) <= 1024 {
+			rightControls = append(rightControls,
+				liveNode("btn.reveal", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+					Label:       u.t("action.reveal"),
+					Variant:     "ghost",
+					ShellAction: "reveal",
+					ShellPath:   safeUIText(u.lastOutPath, 1024),
+				}),
+			)
+		}
+		if u.running {
+			rightControls = append(rightControls,
+				liveNode("btn.cancel", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+					Label:   u.t("action.cancel"),
+					Variant: "danger",
+					Icon:    "close",
+				}),
+			)
+		} else {
+			rightControls = append(rightControls,
+				liveNode("btn.run", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+					Label:    u.t("action.run"),
+					Variant:  "primary",
+					Disabled: len(u.items) == 0,
+				}),
+			)
+		}
 	}
 
 	toggleIcon := "collapse-right"
@@ -634,7 +636,7 @@ func (u *LiveUI) buildFullscreenDialogLocked() pluginapi.UINode {
 	var controlChildren []pluginapi.UINode
 	controlChildren = append(controlChildren,
 		liveNode("fullscreen.mode_bar", pluginapi.UINodeRow, pluginapi.UIContainerProps{
-			Gap:         6,
+			Gap:         4,
 			Align:       "center",
 			NoFillWidth: true,
 		},
@@ -642,19 +644,19 @@ func (u *LiveUI) buildFullscreenDialogLocked() pluginapi.UINode {
 				Label:    u.t("preview.fs_both"),
 				Variant:  modeVariant("both"),
 				Selected: u.fullscreenMode == "both",
-				Height:   28,
+				Height:   32,
 			}),
 			liveNode("btn.fs_mode_after", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 				Label:    u.t("preview.fs_after"),
 				Variant:  modeVariant("after"),
 				Selected: u.fullscreenMode == "after",
-				Height:   28,
+				Height:   32,
 			}),
 			liveNode("btn.fs_mode_before", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 				Label:    u.t("preview.fs_before"),
 				Variant:  modeVariant("before"),
 				Selected: u.fullscreenMode == "before",
-				Height:   28,
+				Height:   32,
 			}),
 		),
 	)
@@ -741,15 +743,16 @@ func (u *LiveUI) buildFullscreenDialogLocked() pluginapi.UINode {
 	)
 
 	controlsRow := liveNode("fullscreen.controls", pluginapi.UINodeRow, pluginapi.UIContainerProps{
-		Gap:       10,
-		Justify:   "between",
-		Align:     "center",
-		Wrap:      true,
-		PaddingH:  10,
-		PaddingV:  6,
-		Surface:   "ground",
-		Border:    true,
-		Shortcuts: []string{"ArrowLeft", "ArrowRight", "=", "-", "0", "1", "2", "3", "f"},
+		Gap:         8,
+		Justify:     "between",
+		Align:       "center",
+		Wrap:        true,
+		PaddingH:    8,
+		PaddingV:    6,
+		Surface:     "paper",
+		BorderSides: [4]int{0, 0, 1, 0},
+		BorderToken: "quiet",
+		Shortcuts:   []string{"Escape", "ArrowLeft", "ArrowRight", "=", "-", "0", "1", "2", "3", "f"},
 	}, controlChildren...)
 
 	var stageContent pluginapi.UINode
@@ -771,8 +774,8 @@ func (u *LiveUI) buildFullscreenDialogLocked() pluginapi.UINode {
 	}
 
 	scrollStage := liveNode("fullscreen.scroll", pluginapi.UINodeScroll, pluginapi.UIContainerProps{
-		Gap:         14,
-		Padding:     16,
+		Gap:         12,
+		Padding:     12,
 		Surface:     "ground",
 		Grow:        true,
 		ScrollBoth:  true,
@@ -785,12 +788,12 @@ func (u *LiveUI) buildFullscreenDialogLocked() pluginapi.UINode {
 		Title:       u.t("preview.fs_title"),
 		Subtitle:    safeUIText(u.previewMetaLineLocked(), 256),
 		Open:        true,
-		Blocking:    true,
+		Blocking:    false,
 		Width:       4096,
 		MaxWidth:    4096,
 		BorderWidth: 3,
 		Shadow:      [2]int{6, 6},
-		Padding:     14,
+		Padding:     12,
 	}, controlsRow, scrollStage)
 }
 
@@ -812,12 +815,11 @@ func (u *LiveUI) buildFullscreenAfterCardLocked() pluginapi.UINode {
 		})
 	}
 	return liveNode("fullscreen.after.card", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
-		Gap:         8,
-		Padding:     12,
+		Gap:         6,
+		Padding:     8,
 		Surface:     "paper",
-		BorderSize:  2,
-		BorderToken: "accent",
-		Shadow:      [2]int{4, 4},
+		BorderSize:  1,
+		BorderToken: "quiet",
 		NoFillWidth: true,
 		Align:       "center",
 	},
@@ -828,7 +830,7 @@ func (u *LiveUI) buildFullscreenAfterCardLocked() pluginapi.UINode {
 			Wrap:    true,
 		},
 			liveNode("fullscreen.after.title", pluginapi.UINodeText, pluginapi.UITextProps{
-				Text:       u.t("preview.after_title"),
+				Text:       u.t("preview.fs_after"),
 				FontSize:   11,
 				FontWeight: 700,
 				Variant:    "accent",
@@ -874,12 +876,11 @@ func (u *LiveUI) buildFullscreenBeforeCardLocked(item imgproc.ImageItem) plugina
 		beforeMeta = strings.ToUpper(string(item.Format)) + " • " + beforeMeta
 	}
 	return liveNode("fullscreen.before.card", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
-		Gap:         8,
-		Padding:     12,
+		Gap:         6,
+		Padding:     8,
 		Surface:     "paper",
-		BorderSize:  2,
-		BorderToken: "ink",
-		Shadow:      [2]int{4, 4},
+		BorderSize:  1,
+		BorderToken: "quiet",
 		NoFillWidth: true,
 		Align:       "center",
 	},
@@ -890,7 +891,7 @@ func (u *LiveUI) buildFullscreenBeforeCardLocked(item imgproc.ImageItem) plugina
 			Wrap:    true,
 		},
 			liveNode("fullscreen.before.title", pluginapi.UINodeText, pluginapi.UITextProps{
-				Text:       u.t("preview.before_title"),
+				Text:       u.t("preview.fs_before"),
 				FontSize:   11,
 				FontWeight: 700,
 				SingleLine: true,
@@ -978,7 +979,7 @@ func (u *LiveUI) buildRightSidebarLocked() pluginapi.UINode {
 		sections = append(sections, statusBox("job.error", "danger", safeUIText(u.t("status.error", u.errorMsg), 4096)))
 	}
 
-	// 1. Image Queue List in Right Sidebar
+	// 1. Collapsible Image Queue
 	sections = append(sections, u.buildQueueSectionLocked()...)
 	sections = append(sections, dividerNode("div.queue"))
 
@@ -996,28 +997,67 @@ func (u *LiveUI) buildRightSidebarLocked() pluginapi.UINode {
 		sections = append(sections, u.buildEditControlsLocked()...)
 	}
 
-	// 3. Output Folder
-	sections = append(sections,
-		dividerNode("div.out"),
-		liveNode("lbl.outdir", pluginapi.UINodeText, pluginapi.UITextProps{
-			Text:       u.t("output.folder"),
-			FontSize:   13,
-			FontWeight: 700,
-		}),
-		liveNode("input.outdir", pluginapi.UINodeDirPicker, pluginapi.UIDirPickerProps{
-			Label:    u.t("output.choose"),
-			Value:    safeUIText(u.outDir, 1024),
-			Disabled: u.overwrite && u.activeTab == "strip_exif",
-		}),
-	)
+	footerActions := []pluginapi.UINode{}
+	if u.running {
+		footerActions = append(footerActions, liveNode("btn.cancel", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+			Label:   u.t("action.cancel"),
+			Variant: "danger",
+			Icon:    "close",
+			Grow:    true,
+		}))
+	} else {
+		footerActions = append(footerActions, liveNode("btn.run", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+			Label:    u.t("action.run"),
+			Variant:  "primary",
+			Disabled: len(u.items) == 0,
+			Grow:     true,
+		}))
+		if u.lastOutPath != "" && filepath.IsAbs(u.lastOutPath) && len(u.lastOutPath) <= 1024 {
+			footerActions = append(footerActions, liveNode("btn.reveal", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+				Label:       u.t("action.reveal"),
+				Variant:     "secondary",
+				ShellAction: "reveal",
+				ShellPath:   safeUIText(u.lastOutPath, 1024),
+			}))
+		}
+	}
 
-	return liveNode("rail.scroll", pluginapi.UINodeScroll, pluginapi.UIContainerProps{
-		Surface:     "paper",
-		Padding:     14,
-		Gap:         12,
+	return liveNode("rail.container", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
 		FillHeight:  true,
+		Gap:         0,
+		Surface:     "paper",
 		BorderSides: [4]int{0, 0, 0, 2},
-	}, sections...)
+	},
+		liveNode("rail.scroll", pluginapi.UINodeScroll, pluginapi.UIContainerProps{
+			Surface: "paper",
+			Padding: 14,
+			Gap:     10,
+			Grow:    true,
+		}, sections...),
+		liveNode("rail.footer", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
+			Surface:     "ground",
+			Padding:     12,
+			Gap:         8,
+			BorderSides: [4]int{2, 0, 0, 0},
+			BorderToken: "ink",
+		},
+			liveNode("lbl.outdir", pluginapi.UINodeText, pluginapi.UITextProps{
+				Text:       u.t("output.folder"),
+				FontSize:   12,
+				FontWeight: 700,
+			}),
+			liveNode("input.outdir", pluginapi.UINodeDirPicker, pluginapi.UIDirPickerProps{
+				Label:    u.t("output.choose"),
+				Value:    safeUIText(u.outDir, 1024),
+				Disabled: u.overwrite && u.activeTab == "strip_exif",
+			}),
+			liveNode("rail.footer_actions", pluginapi.UINodeRow, pluginapi.UIContainerProps{
+				Gap:   8,
+				Align: "center",
+				Wrap:  true,
+			}, footerActions...),
+		),
+	)
 }
 
 func (u *LiveUI) buildQueueSectionLocked() []pluginapi.UINode {
@@ -1026,15 +1066,25 @@ func (u *LiveUI) buildQueueSectionLocked() []pluginapi.UINode {
 		totalBytes += it.SizeBytes
 	}
 
+	toggleIcon := "chevron-down"
+	if u.queueExpanded {
+		toggleIcon = "chevron-up"
+	}
+	summaryLabel := u.t("queue.summary_empty")
+	if len(u.items) > 0 {
+		summaryLabel = u.t("queue.summary", len(u.items), humanBytes(totalBytes))
+	}
+
 	hdrChildren := []pluginapi.UINode{
-		liveNode("queue.title", pluginapi.UINodeText, pluginapi.UITextProps{
-			Text:       fmt.Sprintf("%s (%d)", u.t("queue.title"), len(u.items)),
-			FontSize:   14,
-			FontWeight: 700,
-			Grow:       true,
+		liveNode("btn.queue_toggle", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+			Label:    summaryLabel,
+			Icon:     toggleIcon,
+			Variant:  "ghost",
+			Grow:     true,
+			Selected: u.queueExpanded,
 		}),
 	}
-	if len(u.items) > 0 {
+	if u.queueExpanded && len(u.items) > 0 {
 		hdrChildren = append(hdrChildren, liveNode("btn.clear_all", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 			Label:    u.t("action.clear"),
 			Variant:  "ghost",
@@ -1047,24 +1097,36 @@ func (u *LiveUI) buildQueueSectionLocked() []pluginapi.UINode {
 		liveNode("queue.header", pluginapi.UINodeRow, pluginapi.UIContainerProps{
 			Justify: "between",
 			Align:   "center",
+			Gap:     6,
 		}, hdrChildren...),
+	}
+	if !u.queueExpanded {
+		return nodes
+	}
+
+	nodes = append(nodes,
 		liveNode("queue.add_row", pluginapi.UINodeRow, pluginapi.UIContainerProps{
 			Gap:  6,
 			Wrap: true,
 		},
-			liveNode("btn.queue_add", pluginapi.UINodeFilePicker, pluginapi.UIFilePickerProps{
-				Label:      u.t("action.add_images"),
-				Mode:       "open",
-				Extensions: imageExtensions,
-				Multiple:   true,
-				Disabled:   u.running,
+			liveNode("btn.queue_add", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+				Label:    u.t("action.add_images"),
+				Icon:     "plus",
+				Variant:  "secondary",
+				Disabled: u.running,
+				PickFile: &pluginapi.UIFilePickerProps{
+					Label:      u.t("action.add_images"),
+					Mode:       "open",
+					Extensions: imageExtensions,
+					Multiple:   true,
+				},
 			}),
 			liveNode("btn.add_folder", pluginapi.UINodeDirPicker, pluginapi.UIDirPickerProps{
 				Label:    u.t("action.add_folder"),
 				Disabled: u.running,
 			}),
 		),
-	}
+	)
 
 	if len(u.items) == 0 {
 		nodes = append(nodes, liveNode("queue.empty_lbl", pluginapi.UINodeText, pluginapi.UITextProps{
@@ -1075,25 +1137,18 @@ func (u *LiveUI) buildQueueSectionLocked() []pluginapi.UINode {
 		return nodes
 	}
 
-	nodes = append(nodes, liveNode("queue.stats", pluginapi.UINodeText, pluginapi.UITextProps{
-		Text:        u.t("queue.count", len(u.items), humanBytes(totalBytes)),
-		Variant:     "muted",
-		FontSize:    11,
-		TabularNums: true,
-	}))
-
 	start, end := u.visibleQueueRangeLocked()
 	for i := start; i < end; i++ {
 		it := u.items[i]
 		id := fmt.Sprintf("queue.row.%d", i)
 		selected := i == u.selectedIdx
-		rowSurface := "ground"
-		borderToken := "ink"
-		borderSize := 1
+		rowSurface := "paper"
+		borderToken := "quiet"
+		borderSides := [4]int{0, 0, 1, 0}
 		if selected {
 			rowSurface = "field_support"
 			borderToken = "accent"
-			borderSize = 2
+			borderSides = [4]int{0, 0, 1, 4}
 		}
 
 		var rowChildren []pluginapi.UINode
@@ -1118,14 +1173,10 @@ func (u *LiveUI) buildQueueSectionLocked() []pluginapi.UINode {
 		}
 		metaTip := safeUIText(fmt.Sprintf("%dx%d • %s • %s", it.Width, it.Height, humanBytes(it.SizeBytes), badge), 256)
 
-		btnVariant := "ghost"
-		if selected {
-			btnVariant = "primary"
-		}
 		rowChildren = append(rowChildren,
 			liveNode(fmt.Sprintf("queue.select.%d", i), pluginapi.UINodeButton, pluginapi.UIButtonProps{
 				Label:    safeUIText(it.Name, 120),
-				Variant:  btnVariant,
+				Variant:  "ghost",
 				Selected: selected,
 				Grow:     true,
 				Tooltip:  metaTip,
@@ -1159,22 +1210,23 @@ func (u *LiveUI) buildQueueSectionLocked() []pluginapi.UINode {
 		rowChildren = append(rowChildren,
 			liveNode(fmt.Sprintf("queue.rm.%d", i), pluginapi.UINodeButton, pluginapi.UIButtonProps{
 				Label:    u.t("action.remove"),
-				Icon:     "trash",
+				Icon:     "close",
 				IconOnly: true,
-				Variant:  "danger",
-				Width:    36,
-				Height:   36,
+				Variant:  "ghost",
+				Width:    32,
+				Height:   32,
 				Disabled: u.running,
 				Tooltip:  u.t("action.remove"),
 			}),
 		)
 
 		nodes = append(nodes, liveNode(id, pluginapi.UINodeRow, pluginapi.UIContainerProps{
-			Padding:     6,
+			PaddingV:    4,
+			PaddingH:    6,
 			Gap:         6,
 			Align:       "center",
 			Surface:     rowSurface,
-			BorderSize:  borderSize,
+			BorderSides: borderSides,
 			BorderToken: borderToken,
 		}, rowChildren...))
 	}
@@ -1221,6 +1273,13 @@ func (u *LiveUI) buildQueueSectionLocked() []pluginapi.UINode {
 
 func (u *LiveUI) buildCompressControlsLocked() []pluginapi.UINode {
 	nodes := []pluginapi.UINode{
+		liveNode("compress.presets", pluginapi.UINodeRow, pluginapi.UIContainerProps{Gap: 4, Wrap: true},
+			liveNode("preset.web", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: u.t("compress.preset_web"), Variant: "ghost", Height: 28, Disabled: u.running}),
+			liveNode("preset.social", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: u.t("compress.preset_social"), Variant: "ghost", Height: 28, Disabled: u.running}),
+			liveNode("preset.email", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: u.t("compress.preset_email"), Variant: "ghost", Height: 28, Disabled: u.running}),
+			liveNode("preset.privacy", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: u.t("compress.preset_privacy"), Variant: "ghost", Height: 28, Disabled: u.running}),
+			liveNode("preset.archive", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: u.t("compress.preset_archive"), Variant: "ghost", Height: 28, Disabled: u.running}),
+		),
 		liveNode("compress.mode", pluginapi.UINodeSelect, pluginapi.UISelectProps{
 			Label:    u.t("compress.mode_label"),
 			Value:    u.compressMode,
@@ -1236,6 +1295,7 @@ func (u *LiveUI) buildCompressControlsLocked() []pluginapi.UINode {
 		nodes = append(nodes, liveNode("compress.format", pluginapi.UINodeSelect, pluginapi.UISelectProps{
 			Label:    u.t("compress.format"),
 			Value:    string(u.targetFormat),
+			Style:    "dropdown",
 			Disabled: u.running,
 			Options: []pluginapi.SurfaceOption{
 				{Value: string(imgproc.FormatWebP), Label: "WebP"},
@@ -1251,6 +1311,13 @@ func (u *LiveUI) buildCompressControlsLocked() []pluginapi.UINode {
 		}))
 	}
 
+	advIcon := "chevron-down"
+	advLabel := u.t("action.advanced_show")
+	if u.compressShowAdvanced {
+		advIcon = "chevron-up"
+		advLabel = u.t("action.advanced_hide")
+	}
+
 	nodes = append(nodes,
 		liveNode("slider.quality", pluginapi.UINodeSlider, pluginapi.UISliderProps{
 			Label:       u.t("compress.quality", u.quality),
@@ -1261,29 +1328,34 @@ func (u *LiveUI) buildCompressControlsLocked() []pluginapi.UINode {
 			ValueSuffix: "%",
 			Disabled:    u.running,
 		}),
-		liveNode("compress.maxsize", pluginapi.UINodeSelect, pluginapi.UISelectProps{
-			Label:    u.t("compress.max_size"),
-			Value:    u.maxSizePreset,
-			Disabled: u.running,
-			Options: []pluginapi.SurfaceOption{
-				{Value: "none", Label: "Off"},
-				{Value: "500kb", Label: "500 KB"},
-				{Value: "1mb", Label: "1 MB"},
-				{Value: "2mb", Label: "2 MB"},
-				{Value: "5mb", Label: "5 MB"},
-			},
+		liveNode("btn.compress_adv_toggle", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+			Label:    advLabel,
+			Icon:     advIcon,
+			Variant:  "ghost",
+			Selected: u.compressShowAdvanced,
 		}),
-		liveNode("chk.auto_downscale", pluginapi.UINodeToggle, pluginapi.UIToggleProps{Label: u.t("compress.auto_downscale"), Checked: u.autoDownscale, Disabled: u.running}),
-		liveNode("chk.skip_larger", pluginapi.UINodeToggle, pluginapi.UIToggleProps{Label: u.t("compress.skip_larger"), Checked: u.skipIfLarger, Disabled: u.running}),
-		liveNode("chk.apply_edits", pluginapi.UINodeToggle, pluginapi.UIToggleProps{Label: u.t("compress.apply_edits"), Checked: u.applyEditsToExport, Disabled: u.running}),
-		liveNode("compress.presets", pluginapi.UINodeRow, pluginapi.UIContainerProps{Gap: 8, Wrap: true},
-			liveNode("preset.web", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: u.t("compress.preset_web"), Variant: "secondary", Disabled: u.running}),
-			liveNode("preset.privacy", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: u.t("compress.preset_privacy"), Variant: "ghost", Disabled: u.running}),
-			liveNode("preset.social", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: u.t("compress.preset_social"), Variant: "ghost", Disabled: u.running}),
-			liveNode("preset.email", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: u.t("compress.preset_email"), Variant: "ghost", Disabled: u.running}),
-			liveNode("preset.archive", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: u.t("compress.preset_archive"), Variant: "ghost", Disabled: u.running}),
-		),
 	)
+
+	if u.compressShowAdvanced {
+		nodes = append(nodes,
+			liveNode("compress.maxsize", pluginapi.UINodeSelect, pluginapi.UISelectProps{
+				Label:    u.t("compress.max_size"),
+				Value:    u.maxSizePreset,
+				Style:    "dropdown",
+				Disabled: u.running,
+				Options: []pluginapi.SurfaceOption{
+					{Value: "none", Label: "Off"},
+					{Value: "500kb", Label: "500 KB"},
+					{Value: "1mb", Label: "1 MB"},
+					{Value: "2mb", Label: "2 MB"},
+					{Value: "5mb", Label: "5 MB"},
+				},
+			}),
+			liveNode("chk.auto_downscale", pluginapi.UINodeToggle, pluginapi.UIToggleProps{Label: u.t("compress.auto_downscale"), Checked: u.autoDownscale, Disabled: u.running}),
+			liveNode("chk.skip_larger", pluginapi.UINodeToggle, pluginapi.UIToggleProps{Label: u.t("compress.skip_larger"), Checked: u.skipIfLarger, Disabled: u.running}),
+			liveNode("chk.apply_edits", pluginapi.UINodeToggle, pluginapi.UIToggleProps{Label: u.t("compress.apply_edits"), Checked: u.applyEditsToExport, Disabled: u.running}),
+		)
+	}
 	return nodes
 }
 
@@ -1329,6 +1401,7 @@ func (u *LiveUI) buildResizeCropControlsLocked() []pluginapi.UINode {
 		liveNode("crop.aspect", pluginapi.UINodeSelect, pluginapi.UISelectProps{
 			Label:    u.t("crop.aspect"),
 			Value:    u.cropAspect,
+			Style:    "dropdown",
 			Disabled: u.running,
 			Options: []pluginapi.SurfaceOption{
 				{Value: "free", Label: "Free"},
@@ -1342,7 +1415,7 @@ func (u *LiveUI) buildResizeCropControlsLocked() []pluginapi.UINode {
 			liveNode("btn.rotate_cw", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: u.t("crop.rotate_cw"), Variant: "secondary", Icon: "rotate", Disabled: u.running}),
 			liveNode("btn.flip_h", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: u.t("crop.flip_h"), Variant: "secondary", Disabled: u.running}),
 			liveNode("btn.crop_reset", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: u.t("crop.reset"), Variant: "ghost", Disabled: u.running}),
-			liveNode("btn.apply_aspect_all", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: u.t("crop.apply_all"), Variant: "ghost", Disabled: u.running}),
+			liveNode("btn.apply_aspect_all", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: u.t("crop.apply_all"), Variant: "ghost", Disabled: u.running || len(u.items) <= 1}),
 		),
 	)
 	return nodes
@@ -1378,12 +1451,29 @@ func (u *LiveUI) buildStripControlsLocked() []pluginapi.UINode {
 			FontSize: 12,
 		}))
 	}
+	advIcon := "chevron-down"
+	advLabel := u.t("action.advanced_show")
+	if u.stripShowAdvanced {
+		advIcon = "chevron-up"
+		advLabel = u.t("action.advanced_hide")
+	}
+
 	nodes = append(nodes,
 		liveNode("chk.lossless", pluginapi.UINodeToggle, pluginapi.UIToggleProps{Label: u.t("exif.lossless"), Checked: u.losslessStrip, Disabled: u.running}),
-		liveNode("chk.preserve_icc", pluginapi.UINodeToggle, pluginapi.UIToggleProps{Label: u.t("exif.preserve_icc"), Checked: u.preserveICC, Disabled: u.running}),
-		liveNode("chk.auto_orient", pluginapi.UINodeToggle, pluginapi.UIToggleProps{Label: u.t("exif.auto_orient"), Checked: u.autoOrient, Disabled: u.running}),
 		liveNode("chk.overwrite", pluginapi.UINodeToggle, pluginapi.UIToggleProps{Label: u.t("exif.overwrite"), Checked: u.overwrite, Disabled: u.running}),
+		liveNode("btn.strip_adv_toggle", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+			Label:    advLabel,
+			Icon:     advIcon,
+			Variant:  "ghost",
+			Selected: u.stripShowAdvanced,
+		}),
 	)
+	if u.stripShowAdvanced {
+		nodes = append(nodes,
+			liveNode("chk.preserve_icc", pluginapi.UINodeToggle, pluginapi.UIToggleProps{Label: u.t("exif.preserve_icc"), Checked: u.preserveICC, Disabled: u.running}),
+			liveNode("chk.auto_orient", pluginapi.UINodeToggle, pluginapi.UIToggleProps{Label: u.t("exif.auto_orient"), Checked: u.autoOrient, Disabled: u.running}),
+		)
+	}
 	return nodes
 }
 
@@ -1392,6 +1482,7 @@ func (u *LiveUI) buildRemoveBGControlsLocked() []pluginapi.UINode {
 		liveNode("bg.mode", pluginapi.UINodeSelect, pluginapi.UISelectProps{
 			Label: u.t("bg.engine"),
 			Value: string(u.bgMode),
+			Style: "dropdown",
 			Options: []pluginapi.SurfaceOption{
 				{Value: string(imgproc.BGRemoveCornerFlood), Label: u.t("bg.engine_flood")},
 				{Value: string(imgproc.BGRemovePaperLuminance), Label: u.t("bg.engine_paper")},
@@ -1472,17 +1563,17 @@ func (u *LiveUI) buildRemoveBGControlsLocked() []pluginapi.UINode {
 				}),
 				liveNode("btn.bg_eyedropper", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 					Label:    u.t("edit.eyedropper"),
-					Icon:     "eyedropper",
+					Icon:     "droplet",
 					Variant:  "secondary",
 					Selected: u.bgKeyEyedropper,
 					Disabled: u.running,
 				}),
 			),
-			liveNode("bg.key_swatches", pluginapi.UINodeRow, pluginapi.UIContainerProps{Gap: 6, Wrap: true},
-				liveNode("bg.key_swatch.ffffff", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: "#FFFFFF", Variant: "ghost", Selected: strings.EqualFold(u.bgKeyHex, "#FFFFFF"), Height: 30}),
-				liveNode("bg.key_swatch.000000", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: "#000000", Variant: "ghost", Selected: strings.EqualFold(u.bgKeyHex, "#000000"), Height: 30}),
-				liveNode("bg.key_swatch.00ff00", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: "Green", Variant: "ghost", Selected: strings.EqualFold(u.bgKeyHex, "#00FF00"), Height: 30}),
-				liveNode("bg.key_swatch.0000ff", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: "Blue", Variant: "ghost", Selected: strings.EqualFold(u.bgKeyHex, "#0000FF"), Height: 30}),
+			liveNode("bg.key_swatches", pluginapi.UINodeRow, pluginapi.UIContainerProps{Gap: 4, Wrap: true},
+				liveNode("bg.key_swatch.ffffff", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: "White", Variant: "ghost", Selected: strings.EqualFold(u.bgKeyHex, "#FFFFFF"), Height: 28}),
+				liveNode("bg.key_swatch.000000", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: "Black", Variant: "ghost", Selected: strings.EqualFold(u.bgKeyHex, "#000000"), Height: 28}),
+				liveNode("bg.key_swatch.00ff00", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: "Green", Variant: "ghost", Selected: strings.EqualFold(u.bgKeyHex, "#00FF00"), Height: 28}),
+				liveNode("bg.key_swatch.0000ff", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: "Blue", Variant: "ghost", Selected: strings.EqualFold(u.bgKeyHex, "#0000FF"), Height: 28}),
 			),
 		)
 	}
@@ -1491,32 +1582,10 @@ func (u *LiveUI) buildRemoveBGControlsLocked() []pluginapi.UINode {
 	}
 
 	nodes = append(nodes,
-		liveNode("slider.feather", pluginapi.UINodeSlider, pluginapi.UISliderProps{
-			Label:       u.t("bg.feather", u.bgFeather),
-			Value:       float64(u.bgFeather),
-			Min:         0,
-			Max:         30,
-			Step:        1,
-			ValueSuffix: " px",
-			Disabled:    u.running,
-		}),
-		liveNode("bg.decontaminate", pluginapi.UINodeToggle, pluginapi.UIToggleProps{
-			Label:    u.t("bg.decontaminate"),
-			Checked:  u.bgDecontaminate,
-			Disabled: u.running,
-		}),
-		liveNode("bg.edge_shift", pluginapi.UINodeSlider, pluginapi.UISliderProps{
-			Label:       u.t("bg.edge_shift", u.bgEdgeShift),
-			Value:       float64(u.bgEdgeShift),
-			Min:         -4,
-			Max:         4,
-			Step:        1,
-			ValueSuffix: " px",
-			Disabled:    u.running,
-		}),
 		liveNode("bg.fill", pluginapi.UINodeSelect, pluginapi.UISelectProps{
 			Label:    u.t("bg.fill"),
 			Value:    u.bgFill,
+			Style:    "dropdown",
 			Disabled: u.running,
 			Options: []pluginapi.SurfaceOption{
 				{Value: "transparent", Label: u.t("bg.fill_transparent")},
@@ -1542,12 +1611,12 @@ func (u *LiveUI) buildRemoveBGControlsLocked() []pluginapi.UINode {
 				Placeholder: "#E4EBE2",
 				Disabled:    u.running,
 			}),
-			liveNode("bg.fill_swatches", pluginapi.UINodeRow, pluginapi.UIContainerProps{Gap: 6, Wrap: true},
-				liveNode("bg.swatch.ffffff", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: "#FFFFFF", Variant: "ghost", Selected: strings.EqualFold(u.bgColorHex, "#FFFFFF"), Height: 30}),
-				liveNode("bg.swatch.e4ebe2", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: "#E4EBE2", Variant: "ghost", Selected: strings.EqualFold(u.bgColorHex, "#E4EBE2"), Height: 30}),
-				liveNode("bg.swatch.1f2822", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: "#1F2822", Variant: "ghost", Selected: strings.EqualFold(u.bgColorHex, "#1F2822"), Height: 30}),
-				liveNode("bg.swatch.0ea5e9", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: "#0EA5E9", Variant: "ghost", Selected: strings.EqualFold(u.bgColorHex, "#0EA5E9"), Height: 30}),
-				liveNode("bg.swatch.d93829", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: "#D93829", Variant: "ghost", Selected: strings.EqualFold(u.bgColorHex, "#D93829"), Height: 30}),
+			liveNode("bg.fill_swatches", pluginapi.UINodeRow, pluginapi.UIContainerProps{Gap: 4, Wrap: true},
+				liveNode("bg.swatch.ffffff", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: "White", Variant: "ghost", Selected: strings.EqualFold(u.bgColorHex, "#FFFFFF"), Height: 28}),
+				liveNode("bg.swatch.e4ebe2", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: "Sage", Variant: "ghost", Selected: strings.EqualFold(u.bgColorHex, "#E4EBE2"), Height: 28}),
+				liveNode("bg.swatch.1f2822", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: "Ink", Variant: "ghost", Selected: strings.EqualFold(u.bgColorHex, "#1F2822"), Height: 28}),
+				liveNode("bg.swatch.0ea5e9", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: "Blue", Variant: "ghost", Selected: strings.EqualFold(u.bgColorHex, "#0EA5E9"), Height: 28}),
+				liveNode("bg.swatch.d93829", pluginapi.UINodeButton, pluginapi.UIButtonProps{Label: "Red", Variant: "ghost", Selected: strings.EqualFold(u.bgColorHex, "#D93829"), Height: 28}),
 			),
 		)
 		if u.bgFill == "gradient" {
@@ -1602,50 +1671,91 @@ func (u *LiveUI) buildRemoveBGControlsLocked() []pluginapi.UINode {
 		)
 	}
 
+	bgAdvIcon := "chevron-down"
+	bgAdvLabel := u.t("action.advanced_show")
+	if u.bgShowAdvanced {
+		bgAdvIcon = "chevron-up"
+		bgAdvLabel = u.t("action.advanced_hide")
+	}
+
 	nodes = append(nodes,
-		dividerNode("div.ai_models"),
-		liveNode("btn.ai_models_toggle", pluginapi.UINodeButton, pluginapi.UIButtonProps{
-			Label:    u.t("bg.ai_models_title"),
+		liveNode("btn.bg_adv_toggle", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+			Label:    bgAdvLabel,
+			Icon:     bgAdvIcon,
 			Variant:  "ghost",
-			Selected: u.showModelManager,
+			Selected: u.bgShowAdvanced,
 		}),
 	)
-	if u.showModelManager {
-		installed := imgproc.ListInstalledAIModels(u.sharedToolsDir, u.dataDir, u.customModelPath, u.customInpaintModelPath, u.customRTPath)
-		if len(installed) == 0 {
-			nodes = append(nodes, liveNode("ai.models_empty", pluginapi.UINodeText, pluginapi.UITextProps{
-				Text:     u.t("bg.ai_models_empty"),
-				Variant:  "muted",
-				FontSize: 12,
-			}))
-		} else {
-			for idx, m := range installed {
-				nodes = append(nodes, liveNode(fmt.Sprintf("ai.model_row.%d", idx), pluginapi.UINodeRow, pluginapi.UIContainerProps{
-					Gap:         6,
-					Align:       "center",
-					Padding:     6,
-					Surface:     "ground",
-					BorderSize:  1,
-					BorderToken: "quiet",
-				},
-					liveNode(fmt.Sprintf("ai.model_lbl.%d", idx), pluginapi.UINodeText, pluginapi.UITextProps{
-						Text:        safeUIText(fmt.Sprintf("%s • %s", m.Name, humanBytes(m.SizeBytes)), 120),
-						FontSize:    12,
-						Grow:        true,
-						SingleLine:  true,
-						TabularNums: true,
-					}),
-					liveNode(fmt.Sprintf("ai.model_del.%d", idx), pluginapi.UINodeButton, pluginapi.UIButtonProps{
-						Label:    u.t("action.remove"),
-						Icon:     "trash",
-						IconOnly: true,
-						Variant:  "danger",
-						Width:    36,
-						Height:   36,
-						Disabled: u.running,
-						Tooltip:  u.t("action.remove"),
-					}),
-				))
+
+	if u.bgShowAdvanced {
+		nodes = append(nodes,
+			liveNode("slider.feather", pluginapi.UINodeSlider, pluginapi.UISliderProps{
+				Label:       u.t("bg.feather", u.bgFeather),
+				Value:       float64(u.bgFeather),
+				Min:         0,
+				Max:         30,
+				Step:        1,
+				ValueSuffix: " px",
+				Disabled:    u.running,
+			}),
+			liveNode("bg.decontaminate", pluginapi.UINodeToggle, pluginapi.UIToggleProps{
+				Label:    u.t("bg.decontaminate"),
+				Checked:  u.bgDecontaminate,
+				Disabled: u.running,
+			}),
+			liveNode("bg.edge_shift", pluginapi.UINodeSlider, pluginapi.UISliderProps{
+				Label:       u.t("bg.edge_shift", u.bgEdgeShift),
+				Value:       float64(u.bgEdgeShift),
+				Min:         -4,
+				Max:         4,
+				Step:        1,
+				ValueSuffix: " px",
+				Disabled:    u.running,
+			}),
+			liveNode("btn.ai_models_toggle", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+				Label:    u.t("bg.ai_models_title"),
+				Variant:  "ghost",
+				Selected: u.showModelManager,
+			}),
+		)
+		if u.showModelManager {
+			installed := imgproc.ListInstalledAIModels(u.sharedToolsDir, u.dataDir, u.customModelPath, u.customInpaintModelPath, u.customRTPath)
+			if len(installed) == 0 {
+				nodes = append(nodes, liveNode("ai.models_empty", pluginapi.UINodeText, pluginapi.UITextProps{
+					Text:     u.t("bg.ai_models_empty"),
+					Variant:  "muted",
+					FontSize: 12,
+				}))
+			} else {
+				for idx, m := range installed {
+					nodes = append(nodes, liveNode(fmt.Sprintf("ai.model_row.%d", idx), pluginapi.UINodeRow, pluginapi.UIContainerProps{
+						Gap:         6,
+						Align:       "center",
+						PaddingV:    4,
+						PaddingH:    6,
+						Surface:     "paper",
+						BorderSides: [4]int{0, 0, 1, 0},
+						BorderToken: "quiet",
+					},
+						liveNode(fmt.Sprintf("ai.model_lbl.%d", idx), pluginapi.UINodeText, pluginapi.UITextProps{
+							Text:        safeUIText(fmt.Sprintf("%s • %s", m.Name, humanBytes(m.SizeBytes)), 120),
+							FontSize:    12,
+							Grow:        true,
+							SingleLine:  true,
+							TabularNums: true,
+						}),
+						liveNode(fmt.Sprintf("ai.model_del.%d", idx), pluginapi.UINodeButton, pluginapi.UIButtonProps{
+							Label:    u.t("action.remove"),
+							Icon:     "close",
+							IconOnly: true,
+							Variant:  "ghost",
+							Width:    32,
+							Height:   32,
+							Disabled: u.running,
+							Tooltip:  u.t("action.remove"),
+						}),
+					))
+				}
 			}
 		}
 	}

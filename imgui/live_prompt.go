@@ -138,10 +138,12 @@ func (u *LiveUI) openProfilesModalLocked(tab, selectID string) {
 
 	switch tab {
 	case "custom":
-		if hasTarget && !target.BuiltIn && target.Mode == "api" {
+		if selectID != "" && hasTarget && !target.BuiltIn && target.Mode == "api" {
 			u.profileEditID = target.ID
 			u.profileDraft = target
+			u.profilesCustomFormOpen = true
 		} else {
+			u.profilesCustomFormOpen = u.countCustomAPIProfilesLocked() == 0
 			u.newCustomAPIDraftLocked()
 			return
 		}
@@ -159,6 +161,16 @@ func (u *LiveUI) openProfilesModalLocked(tab, selectID string) {
 		}
 	}
 	u.profileDraftGen++
+}
+
+func (u *LiveUI) countCustomAPIProfilesLocked() int {
+	n := 0
+	for _, p := range u.ensureAIProfileStoreLocked().List() {
+		if !p.BuiltIn && p.Mode == "api" {
+			n++
+		}
+	}
+	return n
 }
 
 func (u *LiveUI) selectFirstLocalProfileLocked() {
@@ -476,6 +488,7 @@ func (u *LiveUI) handlePromptEventLocked(event pluginapi.UIEvent, session *plugi
 			u.profileFormSavedMsg = ""
 			switch u.profilesModalTab {
 			case "custom":
+				u.profilesCustomFormOpen = u.countCustomAPIProfilesLocked() == 0
 				if u.profileDraft.BuiltIn || u.profileDraft.Mode != "api" {
 					u.newCustomAPIDraftLocked()
 				} else {
@@ -541,7 +554,14 @@ func (u *LiveUI) handlePromptEventLocked(event pluginapi.UIEvent, session *plugi
 
 	case "btn.profiles_new_api":
 		u.profilesModalTab = "custom"
+		u.profilesCustomFormOpen = true
 		u.newCustomAPIDraftLocked()
+		return true, true, -1
+
+	case "btn.profiles_custom_back":
+		u.profilesCustomFormOpen = false
+		u.profileFormErr = ""
+		u.profileFormSavedMsg = ""
 		return true, true, -1
 
 	case "btn.profiles_new_local":
@@ -679,6 +699,9 @@ func (u *LiveUI) handlePromptEventLocked(event pluginapi.UIEvent, session *plugi
 			id := resolveTarget()
 			store := u.ensureAIProfileStoreLocked()
 			if err := store.DeleteCustom(id); err == nil {
+				if u.countCustomAPIProfilesLocked() == 0 {
+					u.profilesCustomFormOpen = true
+				}
 				if u.profileEditID == id {
 					u.newCustomAPIDraftLocked()
 				} else {

@@ -32,7 +32,7 @@ func (u *LiveUI) buildEditStageLocked() pluginapi.UINode {
 
 	var stripLeft []pluginapi.UINode
 	for _, tb := range toolBtns {
-		v := "secondary"
+		v := "ghost"
 		sel := u.editTool == tb.id
 		if sel {
 			v = "primary"
@@ -40,9 +40,12 @@ func (u *LiveUI) buildEditStageLocked() pluginapi.UINode {
 		stripLeft = append(stripLeft, liveNode("edit.tool."+tb.id, pluginapi.UINodeButton, pluginapi.UIButtonProps{
 			Label:    tb.label,
 			Icon:     tb.icon,
+			IconOnly: true,
 			Variant:  v,
 			Selected: sel,
-			Height:   30,
+			Width:    36,
+			Height:   36,
+			Tooltip:  tb.label,
 		}))
 	}
 
@@ -51,7 +54,7 @@ func (u *LiveUI) buildEditStageLocked() pluginapi.UINode {
 			Label:    u.t("edit.undo"),
 			Icon:     "undo",
 			IconOnly: true,
-			Variant:  "secondary",
+			Variant:  "ghost",
 			Width:    36,
 			Height:   36,
 			Disabled: !it.Edits.CanUndo() || u.running,
@@ -61,7 +64,7 @@ func (u *LiveUI) buildEditStageLocked() pluginapi.UINode {
 			Label:    u.t("edit.redo"),
 			Icon:     "redo",
 			IconOnly: true,
-			Variant:  "secondary",
+			Variant:  "ghost",
 			Width:    36,
 			Height:   36,
 			Disabled: !it.Edits.CanRedo() || u.running,
@@ -71,27 +74,28 @@ func (u *LiveUI) buildEditStageLocked() pluginapi.UINode {
 			Label:    u.t("edit.compare"),
 			Variant:  boolVariant(u.editCompare),
 			Selected: u.editCompare,
-			Height:   36,
+			Height:   32,
 		}),
 		liveNode("btn.edit_reset", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 			Label:    u.t("edit.reset"),
 			Variant:  "ghost",
-			Height:   36,
+			Height:   32,
 			Disabled: (!it.Edits.HasEdits() && len(u.pendingMaskStrokes) == 0) || u.running,
 		}),
 	}
 
 	actionStrip := liveNode("edit.action_strip", pluginapi.UINodeRow, pluginapi.UIContainerProps{
-		Gap:        6,
-		Padding:    8,
-		Surface:    "paper",
-		BorderSize: 2,
-		Justify:    "between",
-		Align:      "center",
-		Wrap:       true,
+		Gap:         6,
+		Padding:     6,
+		Surface:     "paper",
+		BorderSides: [4]int{0, 0, 1, 0},
+		BorderToken: "quiet",
+		Justify:     "between",
+		Align:       "center",
+		Wrap:        true,
 	},
-		liveNode("edit.tool_group", pluginapi.UINodeRow, pluginapi.UIContainerProps{Gap: 6, Wrap: true, Align: "center", NoFillWidth: true}, stripLeft...),
-		liveNode("edit.hist_group", pluginapi.UINodeRow, pluginapi.UIContainerProps{Gap: 6, Align: "center", NoFillWidth: true}, stripRight...),
+		liveNode("edit.tool_group", pluginapi.UINodeRow, pluginapi.UIContainerProps{Gap: 4, Wrap: true, Align: "center", NoFillWidth: true}, stripLeft...),
+		liveNode("edit.hist_group", pluginapi.UINodeRow, pluginapi.UIContainerProps{Gap: 4, Align: "center", NoFillWidth: true}, stripRight...),
 	)
 
 	aw := max(int(u.afterW), 160)
@@ -211,12 +215,11 @@ func (u *LiveUI) buildEditStageLocked() pluginapi.UINode {
 	}, canvasChildren...)
 
 	editCard := liveNode("edit.main.card", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
-		Gap:         8,
-		Padding:     12,
+		Gap:         6,
+		Padding:     10,
 		Surface:     "paper",
-		BorderSize:  2,
+		BorderSize:  1,
 		BorderToken: "accent",
-		Shadow:      [2]int{4, 4},
 		NoFillWidth: true,
 		Align:       "center",
 	},
@@ -269,12 +272,11 @@ func (u *LiveUI) buildEditStageLocked() pluginapi.UINode {
 			beforeSrc = "asset:" + u.beforePreview
 		}
 		beforeCard := liveNode("edit.before.card", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
-			Gap:         8,
-			Padding:     12,
+			Gap:         6,
+			Padding:     10,
 			Surface:     "paper",
-			BorderSize:  2,
-			BorderToken: "ink",
-			Shadow:      [2]int{4, 4},
+			BorderSize:  1,
+			BorderToken: "quiet",
 			NoFillWidth: true,
 			Align:       "center",
 		},
@@ -432,8 +434,41 @@ func (u *LiveUI) editCanvasInteractionProps(aw, ah int) (interactive, clickable 
 	}
 }
 
+func (u *LiveUI) editToolTitleLocked() string {
+	switch u.editTool {
+	case "ai_prompt":
+		return u.t("edit.tool_ai_prompt")
+	case "brush":
+		return u.t("edit.tool_brush")
+	case "fill":
+		return u.t("edit.tool_fill")
+	case "text":
+		return u.t("edit.tool_text")
+	case "callout":
+		return u.t("edit.tool_callout")
+	case "redact":
+		return u.t("edit.tool_redact")
+	case "shape":
+		return u.t("edit.tool_shape")
+	case "clone":
+		return u.t("edit.tool_clone")
+	case "adjust":
+		return u.t("edit.tool_adjust")
+	case "watermark":
+		return u.t("edit.tool_watermark")
+	default:
+		return u.t("edit.tool_eraser")
+	}
+}
+
 func (u *LiveUI) buildEditControlsLocked() []pluginapi.UINode {
-	var nodes []pluginapi.UINode
+	nodes := []pluginapi.UINode{
+		liveNode("edit.tool_hdr", pluginapi.UINodeText, pluginapi.UITextProps{
+			Text:       u.editToolTitleLocked(),
+			FontSize:   14,
+			FontWeight: 700,
+		}),
+	}
 
 	switch u.editTool {
 	case "ai_prompt":
@@ -444,6 +479,7 @@ func (u *LiveUI) buildEditControlsLocked() []pluginapi.UINode {
 			liveNode("edit.inpaint_engine", pluginapi.UINodeSelect, pluginapi.UISelectProps{
 				Label: u.t("edit.inpaint_engine"),
 				Value: string(u.editInpaintEngine),
+				Style: "dropdown",
 				Options: []pluginapi.SurfaceOption{
 					{Value: string(imgproc.InpaintEngineTelea), Label: u.t("edit.engine_telea")},
 					{Value: string(imgproc.InpaintEnginePatchMatch), Label: u.t("edit.engine_patchmatch")},
@@ -538,6 +574,7 @@ func (u *LiveUI) buildEditControlsLocked() []pluginapi.UINode {
 			liveNode("edit.brush_mode", pluginapi.UINodeSelect, pluginapi.UISelectProps{
 				Label: u.t("edit.brush_mode"),
 				Value: string(u.editBrushMode),
+				Style: "dropdown",
 				Options: []pluginapi.SurfaceOption{
 					{Value: string(imgproc.BrushPaint), Label: u.t("edit.brush_paint")},
 					{Value: string(imgproc.BrushHighlighter), Label: u.t("edit.brush_highlight")},
@@ -569,6 +606,7 @@ func (u *LiveUI) buildEditControlsLocked() []pluginapi.UINode {
 			liveNode("edit.fill_mode", pluginapi.UINodeSelect, pluginapi.UISelectProps{
 				Label: u.t("edit.fill_mode"),
 				Value: u.editFillMode,
+				Style: "dropdown",
 				Options: []pluginapi.SurfaceOption{
 					{Value: "bucket", Label: u.t("edit.fill_bucket")},
 					{Value: "solid", Label: u.t("edit.fill_solid")},
@@ -646,6 +684,7 @@ func (u *LiveUI) buildEditControlsLocked() []pluginapi.UINode {
 			liveNode("edit.text_font", pluginapi.UINodeSelect, pluginapi.UISelectProps{
 				Label: u.t("edit.text_font"),
 				Value: string(u.editTextFont),
+				Style: "dropdown",
 				Options: []pluginapi.SurfaceOption{
 					{Value: string(imgproc.FontBold), Label: "Bold"},
 					{Value: string(imgproc.FontSans), Label: "Regular"},
@@ -729,6 +768,7 @@ func (u *LiveUI) buildEditControlsLocked() []pluginapi.UINode {
 			liveNode("edit.shape_kind", pluginapi.UINodeSelect, pluginapi.UISelectProps{
 				Label: u.t("edit.shape_kind"),
 				Value: string(u.editShapeKind),
+				Style: "dropdown",
 				Options: []pluginapi.SurfaceOption{
 					{Value: string(imgproc.ShapeArrow), Label: u.t("edit.shape_arrow")},
 					{Value: string(imgproc.ShapeRect), Label: u.t("edit.shape_rect")},
@@ -793,6 +833,7 @@ func (u *LiveUI) buildEditControlsLocked() []pluginapi.UINode {
 			liveNode("edit.adjust_preset", pluginapi.UINodeSelect, pluginapi.UISelectProps{
 				Label: u.t("edit.adjust_preset"),
 				Value: presetVal,
+				Style: "dropdown",
 				Options: []pluginapi.SurfaceOption{
 					{Value: "none", Label: "None"},
 					{Value: "auto", Label: "Auto Enhance"},
@@ -859,6 +900,7 @@ func (u *LiveUI) buildEditControlsLocked() []pluginapi.UINode {
 			liveNode("edit.wm_placement", pluginapi.UINodeSelect, pluginapi.UISelectProps{
 				Label: u.t("edit.wm_placement"),
 				Value: wm.Placement,
+				Style: "dropdown",
 				Options: []pluginapi.SurfaceOption{
 					{Value: "br", Label: "Bottom Right"},
 					{Value: "bl", Label: "Bottom Left"},
@@ -905,26 +947,25 @@ func (u *LiveUI) buildEditControlsLocked() []pluginapi.UINode {
 		var histRows []pluginapi.UINode
 		for i := len(ops) - 1; i >= 0; i-- {
 			op := ops[i]
-			visIcon := "eye"
+			visLabel := u.t("edit.layer_hide_short")
 			visTip := u.t("edit.layer_hide")
 			if op.Hidden {
-				visIcon = "eye-off"
+				visLabel = u.t("edit.layer_show_short")
 				visTip = u.t("edit.layer_show")
 			}
 			histRows = append(histRows, liveNode("edit.hist.row."+op.ID, pluginapi.UINodeRow, pluginapi.UIContainerProps{
-				Gap:        6,
-				Padding:    6,
-				Surface:    "ground",
-				BorderSize: 1,
-				Align:      "center",
+				Gap:         6,
+				PaddingV:    4,
+				PaddingH:    6,
+				Surface:     "paper",
+				BorderSides: [4]int{0, 0, 1, 0},
+				BorderToken: "quiet",
+				Align:       "center",
 			},
 				liveNode("btn.edit_vis."+op.ID, pluginapi.UINodeButton, pluginapi.UIButtonProps{
-					Label:    visTip,
-					Icon:     visIcon,
-					IconOnly: true,
+					Label:    visLabel,
 					Variant:  "ghost",
-					Width:    36,
-					Height:   36,
+					Height:   28,
 					Selected: op.Hidden,
 					Disabled: u.running,
 					Tooltip:  visTip,
@@ -937,11 +978,11 @@ func (u *LiveUI) buildEditControlsLocked() []pluginapi.UINode {
 				}),
 				liveNode("edit.hist.rm."+op.ID, pluginapi.UINodeButton, pluginapi.UIButtonProps{
 					Label:    u.t("action.remove"),
-					Icon:     "trash",
+					Icon:     "close",
 					IconOnly: true,
-					Variant:  "danger",
-					Width:    36,
-					Height:   36,
+					Variant:  "ghost",
+					Width:    32,
+					Height:   32,
 					Disabled: u.running,
 					Tooltip:  u.t("action.remove"),
 				}),
@@ -964,25 +1005,54 @@ func (u *LiveUI) buildColorPickerControlsLocked() []pluginapi.UINode {
 			FontWeight: 700,
 		}),
 	}
-	var swatchNodes []pluginapi.UINode
-	for _, hex := range editPaletteHexes {
-		sel := strings.EqualFold(u.editColorHex, hex)
-		v := "ghost"
-		if sel {
-			v = "primary"
+	const (
+		cols  = 7
+		cellW = 40.0
+		cellH = 32.0
+	)
+	paletteOps := make([]pluginapi.UICanvasOp, 0, len(editPaletteHexes)*2)
+	for i, hex := range editPaletteHexes {
+		r := i / cols
+		c := i % cols
+		x := float64(c) * cellW
+		y := float64(r) * cellH
+		if strings.EqualFold(u.editColorHex, hex) {
+			paletteOps = append(paletteOps, pluginapi.UICanvasOp{
+				Kind:  "rect",
+				X:     x + 1,
+				Y:     y + 1,
+				W:     cellW - 2,
+				H:     cellH - 2,
+				Token: "ink",
+			})
+			paletteOps = append(paletteOps, pluginapi.UICanvasOp{
+				Kind:  "rect",
+				X:     x + 4,
+				Y:     y + 4,
+				W:     cellW - 8,
+				H:     cellH - 8,
+				Color: hex,
+			})
+		} else {
+			paletteOps = append(paletteOps, pluginapi.UICanvasOp{
+				Kind:  "rect",
+				X:     x + 2,
+				Y:     y + 2,
+				W:     cellW - 4,
+				H:     cellH - 4,
+				Color: hex,
+			})
 		}
-		swatchNodes = append(swatchNodes, liveNode("btn.edit_swatch."+strings.TrimPrefix(strings.ToLower(hex), "#"), pluginapi.UINodeButton, pluginapi.UIButtonProps{
-			Label:    hex,
-			Variant:  v,
-			Selected: sel,
-			Height:   28,
-		}))
 	}
-	nodes = append(nodes, liveNode("edit.swatches", pluginapi.UINodeRow, pluginapi.UIContainerProps{
-		Gap:   4,
-		Wrap:  true,
-		Width: 280,
-	}, swatchNodes...))
+	nodes = append(nodes, liveNode("edit.palette.canvas", pluginapi.UINodeCanvas, pluginapi.UICanvasProps{
+		Width:       280,
+		Height:      64,
+		Surface:     "ground",
+		BorderWidth: 1,
+		BorderToken: "ink",
+		Clickable:   true,
+		Ops:         paletteOps,
+	}))
 
 	hexVal := u.editColorHex
 	if u.editColorInput != "" {
