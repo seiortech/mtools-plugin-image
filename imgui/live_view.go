@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"path/filepath"
 	"strings"
 	"unicode/utf8"
 
@@ -151,15 +150,17 @@ func (u *LiveUI) buildTopBarLocked() pluginapi.UINode {
 		}),
 	)
 	if u.railCollapsed {
-		if u.lastOutPath != "" && !u.running && filepath.IsAbs(u.lastOutPath) && len(u.lastOutPath) <= 1024 {
-			rightControls = append(rightControls,
-				liveNode("btn.reveal", pluginapi.UINodeButton, pluginapi.UIButtonProps{
-					Label:       u.t("action.reveal"),
-					Variant:     "ghost",
-					ShellAction: "reveal",
-					ShellPath:   safeUIText(u.lastOutPath, 1024),
-				}),
-			)
+		if !u.running {
+			if safeOut, ok := pluginapi.SafeShellPath(u.lastOutPath); ok {
+				rightControls = append(rightControls,
+					liveNode("btn.reveal", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+						Label:       u.t("action.reveal"),
+						Variant:     "ghost",
+						ShellAction: pluginapi.ShellActionReveal,
+						ShellPath:   safeOut,
+					}),
+				)
+			}
 		}
 		if u.running {
 			rightControls = append(rightControls,
@@ -358,12 +359,12 @@ func (u *LiveUI) buildRightSidebarLocked() pluginapi.UINode {
 			Disabled: len(u.items) == 0,
 			Grow:     true,
 		}))
-		if u.lastOutPath != "" && filepath.IsAbs(u.lastOutPath) && len(u.lastOutPath) <= 1024 {
+		if safeOut, ok := pluginapi.SafeShellPath(u.lastOutPath); ok {
 			footerActions = append(footerActions, liveNode("btn.reveal", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 				Label:       u.t("action.reveal"),
 				Variant:     "secondary",
-				ShellAction: "reveal",
-				ShellPath:   safeUIText(u.lastOutPath, 1024),
+				ShellAction: pluginapi.ShellActionReveal,
+				ShellPath:   safeOut,
 			}))
 		}
 	}

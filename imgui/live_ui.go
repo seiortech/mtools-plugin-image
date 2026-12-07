@@ -648,7 +648,9 @@ func (u *LiveUI) applySettingsLocked(settings map[string]string) {
 		return
 	}
 	if v := strings.TrimSpace(settings["output_dir"]); v != "" && !u.outDirDirty {
-		u.outDir = imgproc.ExpandHomePath(v)
+		if expanded := imgproc.ExpandHomePath(v); expanded != "" {
+			u.outDir = filepath.Clean(expanded)
+		}
 	}
 	if v, ok := settings["ai_model_path"]; ok {
 		u.customModelPath = strings.TrimSpace(v)
@@ -697,6 +699,32 @@ func parseJSONSettingsInto(raw []byte, dst map[string]string) bool {
 	return true
 }
 
+func isTildePath(p string) bool {
+	p = strings.TrimSpace(p)
+	return p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`)
+}
+
+// shouldKeepExpandedDir prevents a disk reload from replacing a host-expanded
+// absolute output_dir with an empty value or matching unexpanded tilde path.
+func shouldKeepExpandedDir(existing, incoming string) bool {
+	existing = strings.TrimSpace(existing)
+	if existing == "" || !filepath.IsAbs(existing) {
+		return false
+	}
+	incoming = strings.TrimSpace(incoming)
+	if incoming == "" {
+		return true
+	}
+	if !isTildePath(incoming) {
+		return false
+	}
+	suffix := strings.TrimPrefix(filepath.ToSlash(incoming), "~")
+	if suffix == "" || suffix == "/" {
+		return true
+	}
+	return strings.HasSuffix(strings.ToLower(filepath.ToSlash(filepath.Clean(existing))), strings.ToLower(suffix))
+}
+
 func (u *LiveUI) reloadSettingsFromDiskLocked(session *pluginapi.UISession) {
 	merged := make(map[string]string, 12)
 	// Preserve host-injected system keys that are not stored in plugin settings.json.
@@ -712,12 +740,16 @@ func (u *LiveUI) reloadSettingsFromDiskLocked(session *pluginapi.UISession) {
 		}
 	}
 	// Read plugin settings.json on top.
+	prevOutDir := u.lastSettings["output_dir"]
 	if u.dataDir != "" {
 		if raw, err := os.ReadFile(filepath.Join(u.dataDir, "settings.json")); err == nil {
 			parseJSONSettingsInto(raw, merged)
 		} else if !os.IsNotExist(err) && session != nil {
 			session.Logger().Warn("failed reading plugin settings", "component", "liveui", "error", pluginapi.RedactString(err.Error()))
 		}
+	}
+	if shouldKeepExpandedDir(prevOutDir, merged["output_dir"]) {
+		merged["output_dir"] = prevOutDir
 	}
 	if sd := strings.TrimSpace(merged["shared_tools_dir"]); sd != "" {
 		u.sharedToolsDir = imgproc.ExpandHomePath(sd)

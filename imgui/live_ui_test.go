@@ -1303,3 +1303,55 @@ func TestLiveUIFullscreenNonBlockingAndSidebarDisclosures(t *testing.T) {
 		t.Fatal("expected Back button to return to Custom API list")
 	}
 }
+
+func TestLiveUIRevealSafeShellPathBothLayouts(t *testing.T) {
+	dir := t.TempDir()
+	live, err := NewLiveUI(dir)
+	if err != nil {
+		t.Fatalf("NewLiveUI: %v", err)
+	}
+	defer func() { _ = live.Close(context.Background()) }()
+
+	uncleanAbs := filepath.Join(dir, "nested") + string(filepath.Separator) + ".." + string(filepath.Separator) + "out.png"
+	cleanAbs := filepath.Clean(uncleanAbs)
+	tooLongAbs := filepath.Join(dir, strings.Repeat("x", 1100)+".png")
+	ctrlAbs := filepath.Join(dir, "bad\nout.png")
+
+	for _, collapsed := range []bool{false, true} {
+		for _, bad := range []string{"relative/out.png", tooLongAbs, ctrlAbs} {
+			live.mu.Lock()
+			live.railCollapsed = collapsed
+			live.running = false
+			live.lastOutPath = bad
+			tree := live.buildTreeLocked()
+			live.mu.Unlock()
+			if err := tree.Validate(); err != nil {
+				t.Fatalf("Validate failed (collapsed=%v, path=%q): %v", collapsed, bad, err)
+			}
+			if findTestNode(tree.Root, "btn.reveal") != nil {
+				t.Fatalf("btn.reveal should not render for invalid path %q (collapsed=%v)", bad, collapsed)
+			}
+		}
+
+		live.mu.Lock()
+		live.railCollapsed = collapsed
+		live.running = false
+		live.lastOutPath = uncleanAbs
+		tree := live.buildTreeLocked()
+		live.mu.Unlock()
+		if err := tree.Validate(); err != nil {
+			t.Fatalf("Validate failed for unclean abs path (collapsed=%v): %v", collapsed, err)
+		}
+		btn := findTestNode(tree.Root, "btn.reveal")
+		if btn == nil {
+			t.Fatalf("expected btn.reveal for cleanable abs path (collapsed=%v)", collapsed)
+		}
+		props, err := pluginapi.DecodeProps[pluginapi.UIButtonProps](*btn)
+		if err != nil {
+			t.Fatalf("DecodeProps(btn.reveal): %v", err)
+		}
+		if props.ShellAction != pluginapi.ShellActionReveal || props.ShellPath != cleanAbs {
+			t.Fatalf("collapsed=%v got ShellAction=%q ShellPath=%q, want %q %q", collapsed, props.ShellAction, props.ShellPath, pluginapi.ShellActionReveal, cleanAbs)
+		}
+	}
+}

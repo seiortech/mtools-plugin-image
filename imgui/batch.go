@@ -295,8 +295,8 @@ func (u *LiveUI) runBatchJob(ctx context.Context, spec imgproc.BatchSpec, sessio
 				}
 			}
 		}
-		if firstOut != "" && filepath.IsAbs(firstOut) && len(firstOut) <= 1024 {
-			u.lastOutPath = firstOut
+		if safeOut, ok := pluginapi.SafeShellPath(firstOut); ok {
+			u.lastOutPath = safeOut
 		}
 		if session != nil {
 			session.Logger().Info("batch job completed", "mode", spec.Mode, "files", len(spec.Items), "outputs", outputsCount, "failed", res.Failed, "skipped", res.Skipped, "saved_bytes", savedBytes)
