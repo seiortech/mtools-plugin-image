@@ -1,12 +1,10 @@
 package imgproc
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"image"
 	"image/color"
 	"image/png"
 	"net/http"
@@ -15,31 +13,6 @@ import (
 	"sync/atomic"
 	"testing"
 )
-
-func makeTestPNGBytes(t *testing.T, w, h int, col color.NRGBA) []byte {
-	t.Helper()
-	img := image.NewNRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			img.SetNRGBA(x, y, col)
-		}
-	}
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
-		t.Fatal(err)
-	}
-	return buf.Bytes()
-}
-
-func makeTestNRGBA(w, h int, col color.NRGBA) *image.NRGBA {
-	img := image.NewNRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			img.SetNRGBA(x, y, col)
-		}
-	}
-	return img
-}
 
 func TestValidateEndpointURL(t *testing.T) {
 	if _, err := ValidateEndpointURL("https://api.openai.com/v1", false); err != nil {

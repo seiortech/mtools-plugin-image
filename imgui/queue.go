@@ -329,10 +329,10 @@ func (u *LiveUI) addPathsLocked(paths []string) {
 	prevCount := len(u.items)
 	seen := make(map[string]struct{}, len(u.items))
 	for _, it := range u.items {
-		seen[caseFoldPath(it.Path)] = struct{}{}
+		seen[imgproc.CaseFoldPath(it.Path)] = struct{}{}
 	}
 	for _, p := range paths {
-		key := caseFoldPath(p)
+		key := imgproc.CaseFoldPath(p)
 		if _, exists := seen[key]; exists {
 			continue
 		}
@@ -371,7 +371,7 @@ func (u *LiveUI) startProbeWorkerLocked(paths []string, session *pluginapi.UISes
 
 	existing := make(map[string]struct{}, len(u.items))
 	for _, it := range u.items {
-		existing[caseFoldPath(it.Path)] = struct{}{}
+		existing[imgproc.CaseFoldPath(it.Path)] = struct{}{}
 	}
 
 	u.wg.Add(1)
@@ -383,7 +383,7 @@ func (u *LiveUI) runProbeWorker(ctx context.Context, gen uint64, paths []string,
 
 	var unique []string
 	for _, p := range paths {
-		key := caseFoldPath(p)
+		key := imgproc.CaseFoldPath(p)
 		if _, ok := existing[key]; !ok {
 			existing[key] = struct{}{}
 			unique = append(unique, p)
@@ -425,7 +425,7 @@ func (u *LiveUI) runProbeWorker(ctx context.Context, gen uint64, paths []string,
 			if !u.closed && u.probeGen == gen {
 				curSet := make(map[string]struct{}, len(u.items))
 				for _, cur := range u.items {
-					curSet[caseFoldPath(cur.Path)] = struct{}{}
+					curSet[imgproc.CaseFoldPath(cur.Path)] = struct{}{}
 				}
 				var lastErr string
 				failCount := 0
@@ -439,7 +439,7 @@ func (u *LiveUI) runProbeWorker(ctx context.Context, gen uint64, paths []string,
 					if it == nil {
 						continue
 					}
-					key := caseFoldPath(it.Path)
+					key := imgproc.CaseFoldPath(it.Path)
 					if _, dup := curSet[key]; dup {
 						continue
 					}
@@ -574,7 +574,7 @@ func (u *LiveUI) runThumbWorker(ctx context.Context, session *pluginapi.UISessio
 				img = imgproc.ApplyOrientation(img, it.Meta.Orientation)
 			}
 			thumb := imaging.Fit(img, 48, 48, imaging.Linear)
-			data, err := encodeFastPNG(thumb)
+			data, err := imgproc.EncodeFastPNG(thumb)
 			if err != nil {
 				continue
 			}

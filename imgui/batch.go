@@ -270,12 +270,12 @@ func (u *LiveUI) runBatchJob(ctx context.Context, spec imgproc.BatchSpec, sessio
 		for _, it := range res.Results {
 			switch {
 			case it.Err != nil:
-				u.itemOutcomes[caseFoldPath(it.InputPath)] = batchOutcome{
+				u.itemOutcomes[imgproc.CaseFoldPath(it.InputPath)] = batchOutcome{
 					Status:  "failed",
 					ErrText: mapImgprocError(u, it.Err),
 				}
 			case it.Skipped:
-				u.itemOutcomes[caseFoldPath(it.InputPath)] = batchOutcome{
+				u.itemOutcomes[imgproc.CaseFoldPath(it.InputPath)] = batchOutcome{
 					Status:     "skipped",
 					OutputPath: it.OutputPath,
 				}
@@ -285,7 +285,7 @@ func (u *LiveUI) runBatchJob(ctx context.Context, spec imgproc.BatchSpec, sessio
 				if it.InputBytes > it.OutputBytes && it.OutputBytes > 0 {
 					itemSaved = it.InputBytes - it.OutputBytes
 				}
-				u.itemOutcomes[caseFoldPath(it.InputPath)] = batchOutcome{
+				u.itemOutcomes[imgproc.CaseFoldPath(it.InputPath)] = batchOutcome{
 					Status:     "done",
 					OutputPath: it.OutputPath,
 					SavedBytes: itemSaved,

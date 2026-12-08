@@ -8,6 +8,7 @@ import (
 	"image/color"
 	"image/draw"
 	"regexp"
+	"strconv"
 
 	"github.com/disintegration/imaging"
 )
@@ -55,7 +56,7 @@ func stripSVG(src []byte) []byte {
 		cp := make([]byte, len(b))
 		copy(cp, b)
 		cdatas = append(cdatas, cp)
-		return []byte("\x00MTOOLS_CDATA_" + string(rune('A'+idx%26)) + "_" + itoaSimple(idx) + "\x00")
+		return []byte("\x00MTOOLS_CDATA_" + string(rune('A'+idx%26)) + "_" + strconv.Itoa(idx) + "\x00")
 	})
 	out := svgMetadataRe.ReplaceAll(masked, nil)
 	out = svgRDFRe.ReplaceAll(out, nil)
@@ -64,24 +65,10 @@ func stripSVG(src []byte) []byte {
 	out = svgInkscapePath.ReplaceAll(out, nil)
 	out = svgCommentRe.ReplaceAll(out, nil)
 	for i, b := range cdatas {
-		tok := []byte("\x00MTOOLS_CDATA_" + string(rune('A'+i%26)) + "_" + itoaSimple(i) + "\x00")
+		tok := []byte("\x00MTOOLS_CDATA_" + string(rune('A'+i%26)) + "_" + strconv.Itoa(i) + "\x00")
 		out = bytes.Replace(out, tok, b, 1)
 	}
 	return out
-}
-
-func itoaSimple(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(buf[i:])
 }
 
 func stripJPEG(src []byte, preserveICC bool) ([]byte, error) {

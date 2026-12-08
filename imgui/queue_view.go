@@ -3,6 +3,7 @@ package imgui
 import (
 	"fmt"
 
+	"github.com/seiortech/mtools-plugin-image/internal/imgproc"
 	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
@@ -128,7 +129,7 @@ func (u *LiveUI) buildQueueSectionLocked() []pluginapi.UINode {
 				Tooltip:  metaTip,
 			}),
 		)
-		if oc, ok := u.itemOutcomes[caseFoldPath(it.Path)]; ok {
+		if oc, ok := u.itemOutcomes[imgproc.CaseFoldPath(it.Path)]; ok {
 			badgeTone := "muted"
 			badgeText := u.t("queue.outcome_skipped")
 			switch oc.Status {

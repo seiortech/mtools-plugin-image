@@ -245,13 +245,13 @@ func (u *LiveUI) handleRemoveBGEventLocked(event pluginapi.UIEvent, session *plu
 			models := imgproc.ListInstalledAIModels(u.sharedToolsDir, u.dataDir, u.customModelPath, u.customInpaintModelPath, u.customRTPath)
 			if idx >= 0 && idx < len(models) {
 				if derr := imgproc.DeleteAIModelFile(models[idx].Path); derr == nil {
-					if caseFoldPath(models[idx].Path) == caseFoldPath(u.customModelPath) {
+					if imgproc.CaseFoldPath(models[idx].Path) == imgproc.CaseFoldPath(u.customModelPath) {
 						u.customModelPath = ""
 					}
-					if caseFoldPath(models[idx].Path) == caseFoldPath(u.customInpaintModelPath) {
+					if imgproc.CaseFoldPath(models[idx].Path) == imgproc.CaseFoldPath(u.customInpaintModelPath) {
 						u.customInpaintModelPath = ""
 					}
-					if caseFoldPath(models[idx].Path) == caseFoldPath(u.customRTPath) {
+					if imgproc.CaseFoldPath(models[idx].Path) == imgproc.CaseFoldPath(u.customRTPath) {
 						u.customRTPath = ""
 					}
 					u.refreshAIStatusLocked()

@@ -17,7 +17,9 @@ import (
 	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
-func caseFoldPath(p string) string {
+// CaseFoldPath normalizes a file path to an absolute, case-folded key on
+// case-insensitive filesystems (Windows, macOS).
+func CaseFoldPath(p string) string {
 	clean := filepath.Clean(p)
 	if abs, err := filepath.Abs(clean); err == nil {
 		clean = abs
@@ -44,7 +46,7 @@ func ProcessBatch(ctx context.Context, spec BatchSpec, progress func(done, total
 	if spec.OutDir != "" {
 		needsOutDir := false
 		for i, it := range spec.Items {
-			if !spec.Overwrite || caseFoldPath(outPaths[i]) != caseFoldPath(it.Path) {
+			if !spec.Overwrite || CaseFoldPath(outPaths[i]) != CaseFoldPath(it.Path) {
 				needsOutDir = true
 				break
 			}
@@ -192,8 +194,8 @@ func preResolveOutputPaths(spec BatchSpec) []string {
 	for i, item := range spec.Items {
 		_, targetFmt := effectiveItemFormat(item, spec)
 		cand := resolveOutputPath(item.Path, targetFmt, spec)
-		key := caseFoldPath(cand)
-		if spec.Overwrite && key == caseFoldPath(item.Path) {
+		key := CaseFoldPath(cand)
+		if spec.Overwrite && key == CaseFoldPath(item.Path) {
 			if _, exists := used[key]; !exists {
 				used[key] = 1
 				outPaths[i] = cand
@@ -206,7 +208,7 @@ func preResolveOutputPaths(spec BatchSpec) []string {
 			for {
 				count++
 				alt := fmt.Sprintf("%s_%d%s", stem, count, ext)
-				altKey := caseFoldPath(alt)
+				altKey := CaseFoldPath(alt)
 				if _, taken := used[altKey]; !taken {
 					used[key] = count
 					used[altKey] = 1
@@ -425,7 +427,7 @@ func resolveOutputPath(inputPath string, targetFmt ImageFormat, spec BatchSpec) 
 	stem := strings.TrimSuffix(base, inExt)
 	suffix := spec.Suffix
 	candidate := filepath.Join(dir, stem+suffix+ext)
-	if !spec.Overwrite && caseFoldPath(candidate) == caseFoldPath(inputPath) {
+	if !spec.Overwrite && CaseFoldPath(candidate) == CaseFoldPath(inputPath) {
 		if suffix == "" {
 			suffix = "_out"
 		} else {

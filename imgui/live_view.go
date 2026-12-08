@@ -1,4 +1,4 @@
-﻿package imgui
+package imgui
 
 import (
 	"encoding/json"
@@ -420,7 +420,6 @@ func statusBox(id, tone, msg string) pluginapi.UINode {
 	)
 }
 
-
 func dividerNode(id string) pluginapi.UINode {
 	return liveNode(id, pluginapi.UINodeRow, pluginapi.UIContainerProps{
 		Height:  2,
@@ -458,7 +457,6 @@ func (u *LiveUI) buildCheckerOps(w, h float64) []pluginapi.UICanvasOp {
 	}
 	return ops
 }
-
 
 func humanBytes(b int64) string {
 	if b < 1024 {

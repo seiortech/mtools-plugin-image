@@ -269,13 +269,13 @@ func TestFetchONNXRuntimeRangeAndFullZipFallback(t *testing.T) {
 	companionSO := []byte{0x7F, 'E', 'L', 'F', 0x02, 0x01}
 
 	archive := buildTestZIP(t, map[string][]byte{
-		"runtimes/osx-arm64/native/libonnxruntime.dylib":                 machoLib,
-		"runtimes/linux-x64/native/libonnxruntime.so":                    elfLib,
-		"runtimes/linux-x64/native/libonnxruntime_providers_shared.so":   companionSO,
-		"runtimes/win-amd64/native/onnxruntime.dll":                      peLib,
-		"runtimes/win-x64/native/onnxruntime.dll":                        peLib,
-		"runtimes/win-x64/native/onnxruntime_providers_shared.dll":       peLib,
-		"runtimes/unrelated-huge-blob.bin":                               bytes.Repeat([]byte{'X'}, 64*1024),
+		"runtimes/osx-arm64/native/libonnxruntime.dylib":               machoLib,
+		"runtimes/linux-x64/native/libonnxruntime.so":                  elfLib,
+		"runtimes/linux-x64/native/libonnxruntime_providers_shared.so": companionSO,
+		"runtimes/win-amd64/native/onnxruntime.dll":                    peLib,
+		"runtimes/win-x64/native/onnxruntime.dll":                      peLib,
+		"runtimes/win-x64/native/onnxruntime_providers_shared.dll":     peLib,
+		"runtimes/unrelated-huge-blob.bin":                             bytes.Repeat([]byte{'X'}, 64*1024),
 	})
 
 	sum := sha256.Sum256(machoLib)

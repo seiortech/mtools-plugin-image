@@ -17,27 +17,6 @@ import (
 	"testing"
 )
 
-func makeInpaintTestImage(w, h int) *image.NRGBA {
-	img := image.NewNRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			img.SetNRGBA(x, y, color.NRGBA{
-				R: uint8(40 + (x*140)/max(1, w)),
-				G: uint8(110 + (y*80)/max(1, h)),
-				B: 95,
-				A: 255,
-			})
-		}
-	}
-	// Draw a bright red object in the center to erase.
-	for y := h/2 - 8; y < h/2+8; y++ {
-		for x := w/2 - 8; x < w/2+8; x++ {
-			img.SetNRGBA(x, y, color.NRGBA{R: 235, G: 30, B: 30, A: 255})
-		}
-	}
-	return img
-}
-
 func TestBuildMaskSmartLoopAutoFill(t *testing.T) {
 	// Closed circle of 16 points around center.
 	pts := make([]PointNorm, 0, 17)
@@ -127,25 +106,6 @@ func TestInpaintTeleaAndPatchMatchPreserveUnmasked(t *testing.T) {
 	if _, err := InpaintTelea(cctx, src, mask, 5); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
-}
-
-func makePbValueInfo(name string, elemType int32, dims []int64) []byte {
-	pbDims := make([]pbDim, len(dims))
-	for i, d := range dims {
-		pbDims[i] = pbDim{val: d}
-	}
-	return pbValueInfo(name, elemType, pbDims)
-}
-
-func makePbModel(inputs, outputs [][]byte) []byte {
-	var graph []byte
-	for _, in := range inputs {
-		graph = append(graph, pbBytesField(11, in)...)
-	}
-	for _, out := range outputs {
-		graph = append(graph, pbBytesField(12, out)...)
-	}
-	return pbModel(graph)
 }
 
 func TestInspectONNXInpaintIO(t *testing.T) {
@@ -326,30 +286,6 @@ func TestDecodeInpaintOutputHeuristics(t *testing.T) {
 	if cs.R != 0 || cs.G < 120 || cs.B != 255 {
 		t.Fatalf("expected [-1..1] mapped to (0,128,255), got %+v", cs)
 	}
-}
-
-func makePbNode(name, opType string, inputs, outputs []string) []byte {
-	var node []byte
-	for _, in := range inputs {
-		node = append(node, pbBytesField(1, []byte(in))...)
-	}
-	for _, out := range outputs {
-		node = append(node, pbBytesField(2, []byte(out))...)
-	}
-	if name != "" {
-		node = append(node, pbBytesField(3, []byte(name))...)
-	}
-	node = append(node, pbBytesField(4, []byte(opType))...)
-	return node
-}
-
-func makePbModelOpset(graph []byte, opsetVersion uint64) []byte {
-	var m []byte
-	m = append(m, pbVarintField(1, 7)...) // ir_version = 7
-	m = append(m, pbBytesField(7, graph)...)
-	opset := pbVarintField(2, opsetVersion) // OperatorSetIdProto.version
-	m = append(m, pbBytesField(8, opset)...)
-	return m
 }
 
 func TestWrapONNXInpaintUint8ToFloat32(t *testing.T) {

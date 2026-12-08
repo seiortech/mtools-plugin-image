@@ -11,16 +11,6 @@ import (
 	"testing"
 )
 
-func makeEditorTestImage(w, h int) *image.NRGBA {
-	img := image.NewNRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			img.SetNRGBA(x, y, color.NRGBA{R: 200, G: 210, B: 220, A: 255})
-		}
-	}
-	return img
-}
-
 func TestEditStackUndoRedoAndRemove(t *testing.T) {
 	var st EditStack
 	st.Push(EditOp{ID: "op1", Kind: EditOpBrush, Label: "Brush 1"})

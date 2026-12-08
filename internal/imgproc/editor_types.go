@@ -205,10 +205,10 @@ type CloneOp struct {
 }
 
 type RedactOp struct {
-	Mode         RedactMode   `json:"mode"`
-	Rect         *RectNorm    `json:"rect,omitempty"`
-	Strokes      []MaskStroke `json:"strokes,omitempty"`
-	Strength     int          `json:"strength"` // block px or blur sigma
+	Mode     RedactMode   `json:"mode"`
+	Rect     *RectNorm    `json:"rect,omitempty"`
+	Strokes  []MaskStroke `json:"strokes,omitempty"`
+	Strength int          `json:"strength"` // block px or blur sigma
 }
 
 type ShapeOp struct {
@@ -290,7 +290,7 @@ func (a AdjustmentsSpec) IsIdentity() bool {
 
 type WatermarkSpec struct {
 	Enabled   bool    `json:"enabled"`
-	Kind      string  `json:"kind"`      // "text", "logo"
+	Kind      string  `json:"kind"` // "text", "logo"
 	Text      string  `json:"text"`
 	LogoPath  string  `json:"logo_path"`
 	Placement string  `json:"placement"` // "br", "bl", "tr", "tl", "center", "tiled"

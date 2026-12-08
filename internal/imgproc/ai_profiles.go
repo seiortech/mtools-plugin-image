@@ -51,24 +51,24 @@ type LocalHardwareRequirements struct {
 
 // AIModelProfile represents a recommended preset or saved custom AI edit model.
 type AIModelProfile struct {
-	ID             string                    `json:"id"`
-	Name           string                    `json:"name"`
-	Mode           string                    `json:"mode"` // "api" | "local"
-	Provider       AIProviderKind            `json:"provider"`
-	BaseURL        string                    `json:"base_url,omitempty"`
-	AllowLocalHTTP bool                      `json:"allow_local_http,omitempty"`
-	APIKey         string                    `json:"api_key,omitempty"`
-	Model          string                    `json:"model,omitempty"`
-	LocalPresetID  string                    `json:"local_preset_id,omitempty"`
-	ModelPath      string                    `json:"model_path,omitempty"`
-	VAEPath        string                    `json:"vae_path,omitempty"`
-	ClipLPath      string                    `json:"clip_l_path,omitempty"`
-	T5XXLPath      string                    `json:"t5_xxl_path,omitempty"`
-	SupportsMask   bool                      `json:"supports_mask"`
-	DefaultSteps   int                       `json:"default_steps,omitempty"`
-	DefaultCFG     float64                   `json:"default_cfg,omitempty"`
-	Recommended    bool                      `json:"recommended,omitempty"`
-	BuiltIn        bool                      `json:"built_in,omitempty"`
+	ID             string                     `json:"id"`
+	Name           string                     `json:"name"`
+	Mode           string                     `json:"mode"` // "api" | "local"
+	Provider       AIProviderKind             `json:"provider"`
+	BaseURL        string                     `json:"base_url,omitempty"`
+	AllowLocalHTTP bool                       `json:"allow_local_http,omitempty"`
+	APIKey         string                     `json:"api_key,omitempty"`
+	Model          string                     `json:"model,omitempty"`
+	LocalPresetID  string                     `json:"local_preset_id,omitempty"`
+	ModelPath      string                     `json:"model_path,omitempty"`
+	VAEPath        string                     `json:"vae_path,omitempty"`
+	ClipLPath      string                     `json:"clip_l_path,omitempty"`
+	T5XXLPath      string                     `json:"t5_xxl_path,omitempty"`
+	SupportsMask   bool                       `json:"supports_mask"`
+	DefaultSteps   int                        `json:"default_steps,omitempty"`
+	DefaultCFG     float64                    `json:"default_cfg,omitempty"`
+	Recommended    bool                       `json:"recommended,omitempty"`
+	BuiltIn        bool                       `json:"built_in,omitempty"`
 	LocalReqs      *LocalHardwareRequirements `json:"local_reqs,omitempty"`
 }
 

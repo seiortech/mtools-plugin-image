@@ -12,30 +12,6 @@ import (
 	"testing"
 )
 
-func createTestPNG(t *testing.T, dir, name string, w, h int) string {
-	t.Helper()
-	img := image.NewNRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			img.SetNRGBA(x, y, color.NRGBA{
-				R: uint8((x * 255) / max(w, 1)),
-				G: uint8((y * 255) / max(h, 1)),
-				B: 140,
-				A: 255,
-			})
-		}
-	}
-	var buf bytes.Buffer
-	if err := EncodeImage(&buf, img, FormatPNG, 85); err != nil {
-		t.Fatalf("encode test png: %v", err)
-	}
-	path := filepath.Join(dir, name)
-	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
-		t.Fatalf("write test png: %v", err)
-	}
-	return path
-}
-
 func TestCompressAndConvertFormats(t *testing.T) {
 	dir := t.TempDir()
 	inPath := createTestPNG(t, dir, "sample.png", 120, 80)

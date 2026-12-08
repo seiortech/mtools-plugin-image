@@ -1,12 +1,10 @@
 package imgui
 
 import (
-	"bytes"
 	"container/list"
 	"fmt"
 	"hash/fnv"
 	"image"
-	"image/png"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -207,26 +205,6 @@ func (d *diskAssetLRU) DrainAll() []string {
 	clear(d.items)
 	d.order.Init()
 	return files
-}
-
-func caseFoldPath(p string) string {
-	clean := filepath.Clean(p)
-	if abs, err := filepath.Abs(clean); err == nil {
-		clean = abs
-	}
-	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
-		return strings.ToLower(clean)
-	}
-	return clean
-}
-
-func encodeFastPNG(img image.Image) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := png.Encoder{CompressionLevel: png.BestSpeed}
-	if err := enc.Encode(&buf, img); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
 }
 
 func writeAssetAtomic(assetsDir, name string, data []byte) error {
