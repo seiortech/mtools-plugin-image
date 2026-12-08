@@ -141,6 +141,10 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 				}
 			case "Escape":
 				switch {
+				case u.detectModalOpen:
+					u.detectModalOpen = false
+					u.detectCandidates = nil
+					u.detectSelectedIdx = 0
 				case u.localWarnOpen:
 					u.localWarnOpen = false
 					u.localWarnPendingAction = ""
@@ -213,7 +217,70 @@ func (u *LiveUI) Event(ctx context.Context, event pluginapi.UIEvent, session *pl
 			u.inpaintDownloadCancel()
 		}
 
+	case "btn.history_toggle":
+		u.historyOpen = !u.historyOpen
+		if u.historyOpen {
+			u.railCollapsed = false
+			if u.history != nil {
+				u.historyItems = u.history.All()
+			}
+		}
+	case "img.hist_clear":
+		if u.history != nil {
+			if err := u.history.ClearAll(); err != nil && session != nil {
+				session.Logger().Warn("failed to clear history", "component", "liveui", "err", pluginapi.RedactString(err.Error()))
+			}
+			u.historyItems = u.history.All()
+			u.statusMsg = u.t("history.cleared")
+		}
+	case "btn.prompt_detect_sdcli", "btn.profiles_detect_sdcli":
+		u.startSDCLIDetectLocked(session)
+	case "img.detect_select":
+		if event.Kind == pluginapi.UIEventSelect {
+			if idx, err := strconv.Atoi(strings.TrimSpace(event.Value)); err == nil && idx >= 0 && idx < len(u.detectCandidates) {
+				u.detectSelectedIdx = idx
+			}
+		} else {
+			shouldRender = false
+		}
+	case "img.detect_apply":
+		if u.detectModalOpen && len(u.detectCandidates) > 0 {
+			idx := u.detectSelectedIdx
+			if idx < 0 || idx >= len(u.detectCandidates) {
+				idx = 0
+			}
+			chosen := u.detectCandidates[idx]
+			u.detectModalOpen = false
+			u.detectCandidates = nil
+			u.detectSelectedIdx = 0
+			u.applyDetectedSDCLILocked(chosen, session)
+		} else {
+			shouldRender = false
+		}
+	case "img.detect_cancel", "img.detect_dialog":
+		if event.Node == "img.detect_cancel" || event.Kind == pluginapi.UIEventClose {
+			u.detectModalOpen = false
+			u.detectCandidates = nil
+			u.detectSelectedIdx = 0
+		} else {
+			shouldRender = false
+		}
 	default:
+		if strings.HasPrefix(event.Node, "img.hist_del_") {
+			safeID := strings.TrimPrefix(event.Node, "img.hist_del_")
+			if u.history != nil {
+				if entryID := resolveHistoryEntryID(u.historyItems, safeID); entryID != "" {
+					if err := u.history.Delete(entryID); err != nil && session != nil {
+						session.Logger().Warn("failed to delete history item", "component", "liveui", "err", pluginapi.RedactString(err.Error()))
+					}
+					u.historyItems = u.history.All()
+					u.statusMsg = u.t("history.removed")
+					break
+				}
+			}
+			shouldRender = false
+			break
+		}
 		out := u.dispatchFeatureEventLocked(event, session)
 		if out.alreadyHandled {
 			return nil

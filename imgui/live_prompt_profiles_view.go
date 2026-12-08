@@ -509,6 +509,26 @@ func (u *LiveUI) buildLocalTabLocked(profiles []imgproc.AIModelProfile) []plugin
 			}),
 		),
 		statusBox("profiles.local_note", "warning", u.t("profiles.local_hw_note")),
+		func() pluginapi.UINode {
+			sdLabel := u.t("detect.sdcli_missing")
+			sdTone := "warning"
+			if sdPath := imgproc.ResolveSDCLIEngine(u.sharedToolsDir, u.dataDir, u.customSDCLIPath); sdPath != "" {
+				sdLabel = u.t("detect.sdcli_ready", safeUIText(sdPath, 160))
+				sdTone = "success"
+			}
+			detectLabel := u.t("detect.btn")
+			if u.detectingSDCLI {
+				detectLabel = u.t("detect.scanning")
+			}
+			return liveNode("profiles.sdcli_row", pluginapi.UINodeRow, pluginapi.UIContainerProps{Gap: 8, Align: "center", Wrap: true},
+				statusBox("profiles.sdcli_status", sdTone, sdLabel),
+				liveNode("btn.profiles_detect_sdcli", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+					Label:    detectLabel,
+					Variant:  "secondary",
+					Disabled: u.detectingSDCLI,
+				}),
+			)
+		}(),
 	}
 
 	if !d.BuiltIn {

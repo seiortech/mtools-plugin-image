@@ -149,7 +149,11 @@ func (u *LiveUI) handleQueueEventLocked(event pluginapi.UIEvent, session *plugin
 		dir := strings.TrimSpace(event.Value)
 		if dir != "" {
 			entries, rerr := os.ReadDir(dir)
-			if rerr == nil {
+			if rerr != nil {
+				if u.lastSession != nil {
+					u.lastSession.Logger().Warn("failed to read image folder", "component", "liveui", "error", pluginapi.RedactString(rerr.Error()))
+				}
+			} else {
 				var paths []string
 				for _, e := range entries {
 					if !e.IsDir() && imgproc.IsSupportedExt(e.Name()) {

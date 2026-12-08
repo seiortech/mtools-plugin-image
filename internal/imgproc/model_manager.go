@@ -182,7 +182,7 @@ func ResolveAIModelComponentsIn(sharedToolsDir, dataDir, customModel, customRunt
 		}
 	}
 
-	customModel = strings.TrimSpace(customModel)
+	customModel = ExpandHomePath(strings.TrimSpace(customModel))
 	if customModel != "" {
 		if isRegularNonEmptyFile(customModel) {
 			modelPath = customModel
@@ -205,7 +205,7 @@ func ResolveAIModelComponentsIn(sharedToolsDir, dataDir, customModel, customRunt
 		}
 	}
 
-	customRuntime = strings.TrimSpace(customRuntime)
+	customRuntime = ExpandHomePath(strings.TrimSpace(customRuntime))
 	if customRuntime != "" {
 		if isRegularNonEmptyFile(customRuntime) {
 			runtimePath = customRuntime
@@ -268,7 +268,7 @@ func resolveSearchRoots(sharedToolsDir, dataDir string) []string {
 }
 
 func resolveONNXRuntimeIn(searchRoots []string, customRuntime string) string {
-	customRuntime = strings.TrimSpace(customRuntime)
+	customRuntime = ExpandHomePath(strings.TrimSpace(customRuntime))
 	if customRuntime != "" && isRegularNonEmptyFile(customRuntime) {
 		return customRuntime
 	}
@@ -303,7 +303,7 @@ func resolveONNXRuntimeIn(searchRoots []string, customRuntime string) string {
 // ONNX model (lama_fp32.onnx / migan.onnx) and ONNX Runtime library are installed.
 func ResolveInpaintModelComponentsIn(sharedToolsDir, dataDir, customModel, customRuntime string) (modelPath string, runtimePath string) {
 	searchRoots := resolveSearchRoots(sharedToolsDir, dataDir)
-	customModel = strings.TrimSpace(customModel)
+	customModel = ExpandHomePath(strings.TrimSpace(customModel))
 	if customModel != "" && isRegularNonEmptyFile(customModel) {
 		modelPath = customModel
 	}
@@ -428,6 +428,8 @@ func ListInstalledAIModels(sharedToolsDir, dataDir, customSeg, customInpaint, cu
 			}
 		}
 		add("sdcpp", filepath.Join(root, "models", "sdcpp", sdcliBinaryName()))
+		add("sdcpp", filepath.Join(root, "sdcpp", sdcliBinaryName()))
+		add("sdcpp", filepath.Join(root, sdcliBinaryName()))
 		promptDir := filepath.Join(root, "models", "prompt")
 		if entries, err := os.ReadDir(promptDir); err == nil {
 			for _, ent := range entries {

@@ -105,8 +105,8 @@ func (s *imageServer) Inspect(ctx context.Context, params pluginapi.InspectParam
 		"inpaint": inpaintHelper,
 		"sdcpp":   sdHelper,
 	}
-	if !helper.Found || !inpaintHelper.Found {
-		logger.Debug("inspect helper status", "component", "runner", "u2net_ready", helper.Found, "inpaint_ready", inpaintHelper.Found)
+	if !helper.Found || !inpaintHelper.Found || !sdHelper.Found {
+		logger.Debug("inspect helper status", "component", "runner", "u2net_ready", helper.Found, "inpaint_ready", inpaintHelper.Found, "sdcpp_ready", sdHelper.Found)
 	}
 
 	if files := resolveInputFiles(params.Inputs); len(files) > 0 {
@@ -138,7 +138,7 @@ func (s *imageServer) Inspect(ctx context.Context, params pluginapi.InspectParam
 
 	return pluginapi.InspectResult{
 		HelperStatus: helpers,
-		Logs:         []string{helper.Message, inpaintHelper.Message},
+		Logs:         []string{helper.Message, inpaintHelper.Message, sdHelper.Message},
 	}, nil
 }
 
@@ -234,6 +234,7 @@ func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit 
 			logger.Error("sd-cli fetch failed", "component", "runner", "error", pluginapi.RedactString(err.Error()))
 			return pluginapi.RunResult{JobID: params.JobID}, err
 		}
+		logger.Info("sd-cli fetch completed", "component", "runner", "file", filepath.Base(sdPath))
 		return pluginapi.RunResult{
 			JobID:   params.JobID,
 			Outputs: []string{sdPath},
@@ -245,7 +246,7 @@ func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit 
 		if params.Action == "fetch_inpaint_model_lama" {
 			variant = imgproc.InpaintPresetLaMa
 		}
-		pluginapi.LoggerFromContext(ctx).Info("fetching inpaint model", "variant", string(variant))
+		logger.Info("fetching inpaint model", "component", "runner", "variant", string(variant))
 		_ = emit(pluginapi.Progress{
 			JobID:   params.JobID,
 			Done:    0,
@@ -423,15 +424,36 @@ func (s *imageServer) Run(ctx context.Context, params pluginapi.RunParams, emit 
 			logger.Error("batch action failed", "component", "runner", "action", params.Action, "error", pluginapi.RedactString(err.Error()))
 			return pluginapi.RunResult{JobID: params.JobID}, err
 		}
-		if hist := imgproc.NewHistoryStore(dataDir); hist != nil {
-			_ = hist.Add(imgproc.HistoryItem{
-				ID:          params.JobID,
-				Operation:   params.Action,
-				Summary:     res.Summary,
-				OutputDir:   outDir,
-				FileCount:   len(items),
-				CompletedAt: time.Now(),
-			})
+		if len(res.Outputs) > 0 {
+			if hist := imgproc.NewHistoryStore(dataDir); hist != nil {
+				entryID := strings.TrimSpace(params.JobID)
+				if entryID == "" {
+					entryID = fmt.Sprintf("img-rpc-%d", time.Now().UnixNano())
+				}
+				outFile := res.Outputs[0]
+				histOutDir := outDir
+				if outFile != "" {
+					histOutDir = filepath.Dir(outFile)
+				}
+				title := filepath.Base(outFile)
+				if title == "" || title == "." {
+					title = params.Action
+				}
+				if hErr := hist.Add(imgproc.HistoryItem{
+					ID:          entryID,
+					Operation:   params.Action,
+					Title:       title,
+					Summary:     pluginapi.RedactString(res.Summary),
+					OutputFile:  outFile,
+					OutputDir:   histOutDir,
+					Outputs:     append([]string(nil), res.Outputs...),
+					FileCount:   len(res.Outputs),
+					Status:      "done",
+					CompletedAt: time.Now().UTC(),
+				}); hErr != nil {
+					logger.Warn("failed to record rpc history", "component", "runner", "err", pluginapi.RedactString(hErr.Error()))
+				}
+			}
 		}
 		logger.Info("batch action completed", "component", "runner", "action", params.Action, "outputs", len(res.Outputs))
 		return pluginapi.RunResult{

@@ -222,6 +222,9 @@ func (u *LiveUI) startLocalPromptDownloadLocked(p imgproc.AIModelProfile, sessio
 	u.promptProgressDone = 0
 	u.promptProgressTotal = 100
 	u.promptProgressMsg = u.t("prompt.downloading_local")
+	if session != nil {
+		session.Logger().Info("local prompt download started", "component", "ai_prompt", "profile", p.ID)
+	}
 
 	sharedDir := u.sharedToolsDir
 	if sharedDir == "" && session != nil {
@@ -270,6 +273,9 @@ func (u *LiveUI) startLocalPromptDownloadLocked(p imgproc.AIModelProfile, sessio
 		if dlErr != nil {
 			if errors.Is(dlErr, context.Canceled) {
 				u.statusMsg = u.t("status.canceled")
+				if session != nil {
+					session.Logger().Info("local prompt download canceled", "component", "ai_prompt", "profile", p.ID)
+				}
 			} else {
 				u.promptErr = mapImgprocError(u, dlErr)
 				if session != nil {
@@ -279,6 +285,9 @@ func (u *LiveUI) startLocalPromptDownloadLocked(p imgproc.AIModelProfile, sessio
 		} else {
 			u.refreshLocalPromptStatusLocked()
 			u.statusMsg = u.t("prompt.local_ready")
+			if session != nil {
+				session.Logger().Info("local prompt download completed", "component", "ai_prompt", "profile", p.ID)
+			}
 		}
 		u.mu.Unlock()
 		u.renderThrottled(session, true)

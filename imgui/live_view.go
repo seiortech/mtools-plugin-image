@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"path/filepath"
 	"strings"
 	"unicode/utf8"
 
@@ -86,6 +87,9 @@ func (u *LiveUI) buildTreeLocked() pluginapi.UITree {
 	}
 	if u.profilesModalOpen {
 		rootChildren = append(rootChildren, u.buildAIProfilesDialogLocked())
+	}
+	if u.detectModalOpen && len(u.detectCandidates) > 0 {
+		rootChildren = append(rootChildren, u.buildDetectBinaryDialogLocked())
 	}
 
 	root := liveNode("root.col", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
@@ -187,7 +191,16 @@ func (u *LiveUI) buildTopBarLocked() pluginapi.UINode {
 		toggleIcon = "collapse-left"
 		toggleTip = u.t("action.expand_panel")
 	}
+	histVariant := "secondary"
+	if u.historyOpen {
+		histVariant = "primary"
+	}
 	rightControls = append(rightControls,
+		liveNode("btn.history_toggle", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+			Label:   fmt.Sprintf("%s (%d)", u.t("history.tab"), len(u.historyItems)),
+			Variant: histVariant,
+			Height:  36,
+		}),
 		liveNode("btn.rail_toggle", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 			Label:    toggleTip,
 			Icon:     toggleIcon,
@@ -326,6 +339,22 @@ func (u *LiveUI) buildRightSidebarLocked() pluginapi.UINode {
 		sections = append(sections, statusBox("job.error", "danger", safeUIText(u.t("status.error", u.errorMsg), 4096)))
 	}
 
+	if u.historyOpen {
+		return liveNode("rail.container", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
+			FillHeight:  true,
+			Gap:         0,
+			Surface:     "paper",
+			BorderSides: [4]int{0, 0, 0, 2},
+		},
+			liveNode("rail.scroll", pluginapi.UINodeScroll, pluginapi.UIContainerProps{
+				Surface: "paper",
+				Padding: 14,
+				Gap:     10,
+				Grow:    true,
+			}, u.buildHistoryPanelLocked()),
+		)
+	}
+
 	// 1. Collapsible Image Queue
 	sections = append(sections, u.buildQueueSectionLocked()...)
 	sections = append(sections, dividerNode("div.queue"))
@@ -398,11 +427,21 @@ func (u *LiveUI) buildRightSidebarLocked() pluginapi.UINode {
 				Value:    safeUIText(u.outDir, 1024),
 				Disabled: u.overwrite && u.activeTab == "strip_exif",
 			}),
-			liveNode("rail.footer_actions", pluginapi.UINodeRow, pluginapi.UIContainerProps{
-				Gap:   8,
-				Align: "center",
-				Wrap:  true,
-			}, footerActions...),
+			func() pluginapi.UINode {
+				if safeDir, ok := pluginapi.SafeShellPath(u.outDir); ok && !(u.overwrite && u.activeTab == "strip_exif") {
+					footerActions = append(footerActions, liveNode("btn.open_outdir", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+						Label:       u.t("action.open_folder"),
+						Variant:     "secondary",
+						ShellAction: pluginapi.ShellActionOpenFolder,
+						ShellPath:   safeDir,
+					}))
+				}
+				return liveNode("rail.footer_actions", pluginapi.UINodeRow, pluginapi.UIContainerProps{
+					Gap:   8,
+					Align: "center",
+					Wrap:  true,
+				}, footerActions...)
+			}(),
 		),
 	)
 }
@@ -467,4 +506,74 @@ func humanBytes(b int64) string {
 		return fmt.Sprintf("%.1f KB", kb)
 	}
 	return fmt.Sprintf("%.2f MB", kb/1024)
+}
+
+func (u *LiveUI) buildHistoryPanelLocked() pluginapi.UINode {
+	items := make([]pluginapi.UIHistoryItem, 0, len(u.historyItems))
+	for _, e := range u.historyItems {
+		revealPath := e.OutputFile
+		if revealPath == "" && len(e.Outputs) > 0 {
+			revealPath = e.Outputs[0]
+		}
+		if revealPath == "" {
+			revealPath = e.OutputDir
+		}
+		title := e.Title
+		if title == "" {
+			title = filepath.Base(revealPath)
+		}
+		if title == "" || title == "." {
+			title = e.Operation
+		}
+		items = append(items, pluginapi.UIHistoryItem{
+			ID:         e.ID,
+			Title:      title,
+			Subtitle:   e.Summary,
+			Timestamp:  e.CompletedAt.Local().Format("2006-01-02 15:04"),
+			RevealPath: revealPath,
+			CanDelete:  true,
+		})
+	}
+	return pluginapi.BuildHistorySection(pluginapi.UIHistorySectionProps{
+		IDPrefix:    "img.hist",
+		Title:       u.t("history.title"),
+		EmptyTitle:  u.t("history.empty_title"),
+		EmptyBody:   u.t("history.empty_body"),
+		ShowLabel:   u.t("history.show"),
+		ClearLabel:  u.t("history.clear_all"),
+		DeleteLabel: "×",
+		Items:       items,
+	})
+}
+
+func (u *LiveUI) buildDetectBinaryDialogLocked() pluginapi.UINode {
+	opts := make([]pluginapi.BinaryPickerOption, 0, len(u.detectCandidates))
+	for _, c := range u.detectCandidates {
+		src := c.Source.Label()
+		lbl := "sd-cli — " + src
+		if c.Version != "" {
+			lbl = fmt.Sprintf("sd-cli %s — %s", c.Version, src)
+		}
+		opts = append(opts, pluginapi.BinaryPickerOption{
+			Label:   lbl,
+			Path:    c.Path,
+			Source:  src,
+			Version: c.Version,
+		})
+	}
+	return pluginapi.BuildBinaryPickerDialog(pluginapi.BinaryPickerDialogProps{
+		DialogID:    "img.detect_dialog",
+		SelectID:    "img.detect_select",
+		CancelID:    "img.detect_cancel",
+		ApplyID:     "img.detect_apply",
+		Title:       u.t("detect.modal_title"),
+		Subtitle:    u.t("detect.modal_subtitle"),
+		SelectLabel: u.t("detect.select_label"),
+		PathLabel:   u.t("detect.path_label"),
+		CancelLabel: u.t("detect.cancel"),
+		ApplyLabel:  u.t("detect.apply"),
+		Open:        u.detectModalOpen,
+		SelectedIdx: u.detectSelectedIdx,
+		Options:     opts,
+	})
 }

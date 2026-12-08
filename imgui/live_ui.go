@@ -5,12 +5,17 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/seiortech/mtools-plugin-image/internal/imgproc"
+	"github.com/seiortech/mtools-sdk/bindiscover"
+	"github.com/seiortech/mtools-sdk/job"
 	"github.com/seiortech/mtools-sdk/pluginapi"
+	"github.com/seiortech/mtools-sdk/settings"
 	"github.com/seiortech/mtools-sdk/ui/i18n"
 )
 
@@ -41,8 +46,10 @@ type LiveUI struct {
 	assetSeq uint64
 	catalog  *i18n.Catalog
 	lang     i18n.Lang
-	dataDir  string
-	history  *imgproc.HistoryStore
+	dataDir      string
+	history      imgproc.HistoryRepository
+	historyOpen  bool
+	historyItems []job.HistoryEntry
 
 	sessionCtx      context.Context
 	sessionCancel   context.CancelFunc
@@ -245,6 +252,13 @@ type LiveUI struct {
 	promptDownloadCancel     context.CancelFunc
 	customSDCLIPath          string
 	sdCLIFound               bool
+	detectingSDCLI           bool
+	detectModalOpen          bool
+	detectCandidates         []bindiscover.Candidate
+	detectSelectedIdx        int
+	discoverer               bindiscover.Discoverer
+	detectTimeout            time.Duration
+	detectCancel             context.CancelFunc
 	localModelReady          bool
 	localPreflight           imgproc.LocalPreflightReport
 	localWarnOpen            bool
@@ -432,6 +446,183 @@ func normalizeThemeMode(theme string) string {
 		return "dark"
 	}
 	return "light"
+}
+
+// SetHistoryRepository overrides the history repository (intended for tests).
+func (u *LiveUI) SetHistoryRepository(repo imgproc.HistoryRepository) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.history = repo
+	if repo != nil {
+		u.historyItems = repo.All()
+	} else {
+		u.historyItems = nil
+	}
+}
+
+// SetDiscoverer overrides sd-cli binary discovery (intended for tests).
+func (u *LiveUI) SetDiscoverer(d bindiscover.Discoverer) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.discoverer = d
+}
+
+// SetDetectTimeout overrides sd-cli detection timeout (intended for tests).
+func (u *LiveUI) SetDetectTimeout(d time.Duration) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.detectTimeout = d
+}
+
+func (u *LiveUI) persistPluginSettingLocked(key, val string, session *pluginapi.UISession) {
+	if u.dataDir == "" || key == "" {
+		return
+	}
+	if err := os.MkdirAll(u.dataDir, 0o700); err != nil {
+		if session != nil {
+			session.Logger().Warn("failed to create plugin data dir for settings", "component", "liveui", "err", pluginapi.RedactString(err.Error()))
+		}
+		return
+	}
+	settingsPath := filepath.Join(u.dataDir, "settings.json")
+	store, err := settings.NewJSONSettingsStore(settingsPath, nil)
+	if err != nil {
+		if session != nil {
+			session.Logger().Warn("failed to open settings store", "component", "liveui", "err", pluginapi.RedactString(err.Error()))
+		}
+		return
+	}
+	store.Set(key, val)
+	if err := store.Save(); err != nil {
+		if session != nil {
+			session.Logger().Warn("failed to save settings.json", "component", "liveui", "key", key, "err", pluginapi.RedactString(err.Error()))
+		}
+		u.errorMsg = u.t("detect.save_warning")
+	}
+}
+
+func (u *LiveUI) startSDCLIDetectLocked(session *pluginapi.UISession) {
+	if u.closed || u.detectingSDCLI {
+		return
+	}
+	if u.detectCancel != nil {
+		u.detectCancel()
+	}
+	timeout := u.detectTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	baseCtx := u.sessionCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	dctx, cancel := context.WithTimeout(baseCtx, timeout)
+	u.detectCancel = cancel
+	u.detectingSDCLI = true
+	u.errorMsg = ""
+	u.statusMsg = ""
+
+	sharedDir := u.sharedToolsDir
+	dataDir := u.dataDir
+	customPath := u.customSDCLIPath
+	disc := u.discoverer
+
+	u.wg.Add(1)
+	go func() {
+		defer u.wg.Done()
+		defer cancel()
+
+		cands := imgproc.DiscoverSDCLIWith(dctx, disc, sharedDir, dataDir, customPath, true)
+
+		u.mu.Lock()
+		if u.closed {
+			u.mu.Unlock()
+			return
+		}
+		u.detectingSDCLI = false
+		switch len(cands) {
+		case 0:
+			if errors.Is(dctx.Err(), context.DeadlineExceeded) {
+				u.errorMsg = u.t("detect.timed_out")
+			} else {
+				u.errorMsg = u.t("detect.none_found")
+			}
+			u.detectModalOpen = false
+			u.detectCandidates = nil
+			u.detectSelectedIdx = 0
+		case 1:
+			u.applyDetectedSDCLILocked(cands[0], session)
+		default:
+			u.detectCandidates = cands
+			u.detectSelectedIdx = 0
+			u.detectModalOpen = true
+		}
+		u.rev++
+		tree := u.buildTreeLocked()
+		u.mu.Unlock()
+		if session != nil {
+			session.Logger().Info("sd-cli auto-detect complete", "component", "liveui", "candidates", len(cands))
+			_ = session.Render(tree)
+		}
+	}()
+}
+
+func (u *LiveUI) applyDetectedSDCLILocked(cand bindiscover.Candidate, session *pluginapi.UISession) {
+	chosen := filepath.Clean(strings.TrimSpace(cand.Path))
+	if chosen == "" {
+		return
+	}
+	u.customSDCLIPath = chosen
+	if u.lastSettings == nil {
+		u.lastSettings = make(map[string]string)
+	}
+	u.lastSettings["sd_cli_path"] = chosen
+	u.persistPluginSettingLocked("sd_cli_path", chosen, session)
+	u.refreshLocalPromptStatusLocked()
+	if u.errorMsg == "" {
+		ver := cand.Version
+		if ver != "" {
+			u.statusMsg = fmt.Sprintf("Selected sd-cli %s (%s)", ver, cand.Source.Label())
+		} else {
+			u.statusMsg = fmt.Sprintf("Selected sd-cli (%s)", cand.Source.Label())
+		}
+	}
+}
+
+func resolveHistoryEntryID(entries []job.HistoryEntry, targetSafeID string) string {
+	used := make(map[string]int, len(entries))
+	for i, e := range entries {
+		if i >= 50 {
+			break
+		}
+		var b strings.Builder
+		for _, r := range strings.ToLower(strings.TrimSpace(e.ID)) {
+			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-' {
+				b.WriteRune(r)
+			} else {
+				b.WriteByte('_')
+			}
+			if b.Len() >= 32 {
+				break
+			}
+		}
+		base := b.String()
+		if base == "" {
+			base = fmt.Sprintf("item_%d", i+1)
+		}
+		used[base]++
+		safeID := base
+		if used[base] > 1 {
+			safeID = fmt.Sprintf("%s_%d", base, used[base])
+			if len(safeID) > 32 {
+				safeID = safeID[:32]
+			}
+		}
+		if safeID == targetSafeID {
+			return e.ID
+		}
+	}
+	return ""
 }
 
 // Open initializes state from launch params and settings and returns the initial UITree.

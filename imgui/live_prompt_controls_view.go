@@ -164,8 +164,27 @@ func (u *LiveUI) buildAIPromptControlsLocked() []pluginapi.UINode {
 	} else if activeProfile.Mode == "local" {
 		u.refreshLocalPreflightLocked(activeProfile)
 		nodes = append(nodes, u.buildLocalRequirementsCardLocked(activeProfile))
+		sdLabel := u.t("detect.sdcli_missing")
+		sdTone := "warning"
+		if sdPath := imgproc.ResolveSDCLIEngine(u.sharedToolsDir, u.dataDir, u.customSDCLIPath); sdPath != "" {
+			sdLabel = u.t("detect.sdcli_ready", safeUIText(sdPath, 160))
+			sdTone = "success"
+		}
+		detectLabel := u.t("detect.btn")
+		if u.detectingSDCLI {
+			detectLabel = u.t("detect.scanning")
+		}
+		nodes = append(nodes,
+			statusBox("prompt.sdcli_status", sdTone, sdLabel),
+		)
+		dlActs := []pluginapi.UINode{
+			liveNode("btn.prompt_detect_sdcli", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+				Label:    detectLabel,
+				Variant:  "secondary",
+				Disabled: u.detectingSDCLI || u.promptDownloading || u.promptRunning,
+			}),
+		}
 		if !u.sdCLIFound || !u.localModelReady {
-			dlActs := []pluginapi.UINode{}
 			if activeProfile.BuiltIn {
 				dlActs = append(dlActs, liveNode("btn.prompt_dl_local", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 					Label:    u.t("prompt.dl_local"),
@@ -192,8 +211,8 @@ func (u *LiveUI) buildAIPromptControlsLocked() []pluginapi.UINode {
 					},
 				}),
 			)
-			nodes = append(nodes, liveNode("prompt.local_setup_acts", pluginapi.UINodeRow, pluginapi.UIContainerProps{Gap: 6, Wrap: true}, dlActs...))
 		}
+		nodes = append(nodes, liveNode("prompt.local_setup_acts", pluginapi.UINodeRow, pluginapi.UIContainerProps{Gap: 6, Wrap: true}, dlActs...))
 	}
 
 	if u.promptErr != "" {

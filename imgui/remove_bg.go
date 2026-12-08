@@ -188,6 +188,7 @@ func (u *LiveUI) handleRemoveBGEventLocked(event pluginapi.UIEvent, session *plu
 	case "btn.ai_locate":
 		if event.Value != "" {
 			u.customModelPath = strings.TrimSpace(event.Value)
+			u.persistPluginSettingLocked("ai_model_path", u.customModelPath, session)
 			u.refreshAIStatusLocked()
 			return handledOutcome(true, 15*time.Millisecond)
 		}
@@ -196,6 +197,7 @@ func (u *LiveUI) handleRemoveBGEventLocked(event pluginapi.UIEvent, session *plu
 	case "btn.ai_locate_runtime":
 		if event.Value != "" {
 			u.customRTPath = strings.TrimSpace(event.Value)
+			u.persistPluginSettingLocked("onnx_runtime_path", u.customRTPath, session)
 			u.refreshAIStatusLocked()
 			return handledOutcome(true, 15*time.Millisecond)
 		}
@@ -244,7 +246,11 @@ func (u *LiveUI) handleRemoveBGEventLocked(event pluginapi.UIEvent, session *plu
 		if idx, err := strconv.Atoi(idxStr); err == nil {
 			models := imgproc.ListInstalledAIModels(u.sharedToolsDir, u.dataDir, u.customModelPath, u.customInpaintModelPath, u.customRTPath)
 			if idx >= 0 && idx < len(models) {
-				if derr := imgproc.DeleteAIModelFile(models[idx].Path); derr == nil {
+				if derr := imgproc.DeleteAIModelFile(models[idx].Path); derr != nil {
+					if session != nil {
+						session.Logger().Warn("failed to delete AI model file", "component", "liveui", "err", pluginapi.RedactString(derr.Error()))
+					}
+				} else {
 					if imgproc.CaseFoldPath(models[idx].Path) == imgproc.CaseFoldPath(u.customModelPath) {
 						u.customModelPath = ""
 					}
@@ -336,10 +342,10 @@ func (u *LiveUI) runDownloadAIModel(ctx context.Context, session *pluginapi.UISe
 		if !errors.Is(err, context.Canceled) {
 			u.errorMsg = u.formatAIDownloadError(err)
 			if session != nil {
-				session.Logger().Error("ai model download failed", "error", pluginapi.RedactString(err.Error()))
+				session.Logger().Error("ai model download failed", "component", "liveui", "error", pluginapi.RedactString(err.Error()))
 			}
 		} else if session != nil {
-			session.Logger().Info("ai model download canceled")
+			session.Logger().Info("ai model download canceled", "component", "liveui")
 		}
 		u.progressMsg = ""
 	} else {
@@ -349,7 +355,7 @@ func (u *LiveUI) runDownloadAIModel(ctx context.Context, session *pluginapi.UISe
 		u.statusMsg = u.t("bg.ai_ready")
 		u.progressMsg = ""
 		if session != nil {
-			session.Logger().Info("ai model download completed")
+			session.Logger().Info("ai model download completed", "component", "liveui")
 		}
 		if len(u.items) > 0 {
 			u.schedulePreviewLocked(0, session)

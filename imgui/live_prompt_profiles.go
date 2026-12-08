@@ -237,6 +237,9 @@ func (u *LiveUI) saveInlineQuickKeyLocked() bool {
 	store := u.ensureAIProfileStoreLocked()
 	if err := store.SetProviderKey(p.Provider, trimmed); err != nil {
 		u.promptErr = mapImgprocError(u, err)
+		if u.lastSession != nil {
+			u.lastSession.Logger().Warn("failed to save provider key", "component", "ai_prompt", "provider", string(p.Provider), "error", pluginapi.RedactString(err.Error()))
+		}
 		return false
 	}
 	u.promptQuickKeyDraft = ""
@@ -332,6 +335,7 @@ func (u *LiveUI) handlePromptEventLocked(event pluginapi.UIEvent, session *plugi
 	case "btn.prompt_locate_sdcli":
 		if p := strings.TrimSpace(event.Value); p != "" {
 			u.customSDCLIPath = p
+			u.persistPluginSettingLocked("sd_cli_path", p, session)
 			u.refreshLocalPromptStatusLocked()
 			return true, true, -1
 		}
@@ -627,6 +631,9 @@ func (u *LiveUI) handlePromptEventLocked(event pluginapi.UIEvent, session *plugi
 			}
 			if err := store.SetPresetOverride(u.profileDraft.ID, ov); err != nil {
 				u.profileFormErr = mapImgprocError(u, err)
+				if u.lastSession != nil {
+					u.lastSession.Logger().Warn("failed to save preset override", "component", "ai_prompt", "profile", u.profileDraft.ID, "error", pluginapi.RedactString(err.Error()))
+				}
 				return true, true, -1
 			}
 			u.promptProfileID = u.profileDraft.ID
@@ -637,6 +644,9 @@ func (u *LiveUI) handlePromptEventLocked(event pluginapi.UIEvent, session *plugi
 			u.profileDraft.APIKey = strings.TrimSpace(u.profileDraft.APIKey)
 			if err := store.UpsertCustom(u.profileDraft); err != nil {
 				u.profileFormErr = mapImgprocError(u, err)
+				if u.lastSession != nil {
+					u.lastSession.Logger().Warn("failed to save custom profile", "component", "ai_prompt", "profile", u.profileDraft.ID, "error", pluginapi.RedactString(err.Error()))
+				}
 				return true, true, -1
 			}
 			u.promptProfileID = u.profileDraft.ID
@@ -649,7 +659,9 @@ func (u *LiveUI) handlePromptEventLocked(event pluginapi.UIEvent, session *plugi
 
 	case "btn.profiles_delete":
 		if !u.profileDraft.BuiltIn && u.profileEditID != "" {
-			_ = u.ensureAIProfileStoreLocked().DeleteCustom(u.profileEditID)
+			if err := u.ensureAIProfileStoreLocked().DeleteCustom(u.profileEditID); err != nil && u.lastSession != nil {
+				u.lastSession.Logger().Warn("failed to delete custom profile", "component", "ai_prompt", "profile", u.profileEditID, "error", pluginapi.RedactString(err.Error()))
+			}
 			u.promptProfileID = u.aiProfileStore.DefaultProfileID()
 			u.profilesModalOpen = false
 			u.refreshLocalPromptStatusLocked()
@@ -690,7 +702,11 @@ func (u *LiveUI) handlePromptEventLocked(event pluginapi.UIEvent, session *plugi
 		case strings.HasPrefix(event.Node, "btn.profiles_del_custom."):
 			id := resolveTarget()
 			store := u.ensureAIProfileStoreLocked()
-			if err := store.DeleteCustom(id); err == nil {
+			if err := store.DeleteCustom(id); err != nil {
+				if u.lastSession != nil {
+					u.lastSession.Logger().Warn("failed to delete custom profile", "component", "ai_prompt", "profile", id, "error", pluginapi.RedactString(err.Error()))
+				}
+			} else {
 				if u.countCustomAPIProfilesLocked() == 0 {
 					u.profilesCustomFormOpen = true
 				}

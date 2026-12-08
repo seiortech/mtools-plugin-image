@@ -153,6 +153,17 @@ func (u *LiveUI) buildQueueSectionLocked() []pluginapi.UINode {
 				FontWeight: 700,
 				SingleLine: true,
 			})))
+			if oc.Status == "done" {
+				if safeOut, ok := pluginapi.SafeShellPath(oc.OutputPath); ok {
+					rowChildren = append(rowChildren, liveNode(fmt.Sprintf("q.reveal.%d", i), pluginapi.UINodeButton, pluginapi.UIButtonProps{
+						Label:       u.t("history.show"),
+						Variant:     "ghost",
+						Height:      28,
+						ShellAction: pluginapi.ShellActionReveal,
+						ShellPath:   safeOut,
+					}))
+				}
+			}
 		}
 		rowChildren = append(rowChildren,
 			liveNode(fmt.Sprintf("queue.rm.%d", i), pluginapi.UINodeButton, pluginapi.UIButtonProps{

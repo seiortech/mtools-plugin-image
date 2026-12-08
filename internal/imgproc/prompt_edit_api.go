@@ -92,6 +92,7 @@ func (e *APIPromptEngine) Edit(ctx context.Context, req PromptEditRequest, progr
 	if err != nil {
 		return PromptEditResult{}, err
 	}
+	pluginapi.LoggerFromContext(ctx).With("component", "prompt").Info("starting API prompt edit", "provider", string(req.Profile.Provider), "host", baseURL.Host)
 	isLoopback := isLoopbackHost(baseURL.Hostname())
 	apiKey := strings.TrimSpace(req.Profile.APIKey)
 	if apiKey == "" && !(req.Profile.AllowLocalHTTP && isLoopback) {
@@ -159,18 +160,23 @@ func buildBinaryMaskPNG(mask []uint8, w, h int) ([]byte, error) {
 }
 
 func (e *APIPromptEngine) doBoundedRequest(req *http.Request) (int, []byte, error) {
+	log := pluginapi.LoggerFromContext(req.Context()).With("component", "prompt")
 	resp, err := e.Client.Do(req)
 	if err != nil {
+		log.Warn("API prompt request failed", "host", req.URL.Host, "err", pluginapi.RedactString(err.Error()))
 		return 0, nil, fmt.Errorf("%w: %s", ErrAIProviderFailed, pluginapi.RedactString(err.Error()))
 	}
 	defer resp.Body.Close()
 	body, rerr := io.ReadAll(io.LimitReader(resp.Body, MaxAPIResponseBytes+1))
 	if rerr != nil {
+		log.Warn("API prompt read failed", "host", req.URL.Host, "status", resp.StatusCode, "err", pluginapi.RedactString(rerr.Error()))
 		return resp.StatusCode, nil, fmt.Errorf("%w: %s", ErrAIProviderFailed, pluginapi.RedactString(rerr.Error()))
 	}
 	if int64(len(body)) > MaxAPIResponseBytes {
+		log.Warn("API prompt response exceeded limit", "host", req.URL.Host, "status", resp.StatusCode)
 		return resp.StatusCode, nil, fmt.Errorf("%w: response exceeded %d MiB limit", ErrAIProviderFailed, MaxAPIResponseBytes>>20)
 	}
+	log.Info("API prompt response received", "host", req.URL.Host, "status", resp.StatusCode, "bytes", len(body))
 	return resp.StatusCode, body, nil
 }
 

@@ -67,6 +67,8 @@ func (e *LocalSDPromptEngine) Edit(ctx context.Context, req PromptEditRequest, p
 	}
 
 	args := buildSDCLIArgs(req, files, inPath, maskPath, outPath)
+	log := pluginapi.LoggerFromContext(ctx).With("component", "prompt")
+	log.Info("starting local sd-cli edit", "bin", filepath.Base(sdBin))
 	cmd := exec.CommandContext(ctx, sdBin, args...)
 	prepareCommand(cmd)
 	cmd.Dir = jobDir
@@ -116,6 +118,7 @@ func (e *LocalSDPromptEngine) Edit(ctx context.Context, req PromptEditRequest, p
 		return PromptEditResult{}, ctx.Err()
 	}
 	if waitErr != nil {
+		log.Warn("local sd-cli edit failed", "bin", filepath.Base(sdBin), "err", pluginapi.RedactString(waitErr.Error()))
 		detail := pluginapi.RedactString(strings.Join(lastLines, " | "))
 		if detail != "" {
 			return PromptEditResult{}, fmt.Errorf("%w: %s", ErrAIProviderFailed, pluginapi.TruncateUTF8(detail, 240))
@@ -127,6 +130,7 @@ func (e *LocalSDPromptEngine) Edit(ctx context.Context, req PromptEditRequest, p
 	if err != nil {
 		return PromptEditResult{}, fmt.Errorf("%w: local engine did not produce a valid output image", ErrAIProviderFailed)
 	}
+	log.Info("local sd-cli edit complete", "bin", filepath.Base(sdBin))
 	return PromptEditResult{Image: imageToNRGBACopy(img)}, nil
 }
 

@@ -35,6 +35,7 @@ func (u *LiveUI) Close(ctx context.Context) error {
 		u.promptCancel,
 		u.promptDownloadCancel,
 		u.probeCancel,
+		u.detectCancel,
 		u.sessionCancel,
 	} {
 		if fn != nil {
@@ -49,6 +50,7 @@ func (u *LiveUI) Close(ctx context.Context) error {
 	u.promptCancel = nil
 	u.promptDownloadCancel = nil
 	u.probeCancel = nil
+	u.detectCancel = nil
 
 	var assetsDir string
 	if u.lastSession != nil {
@@ -107,6 +109,9 @@ func (u *LiveUI) Open(ctx context.Context, params pluginapi.UIOpenParams, sessio
 
 	if session != nil {
 		u.lastSession = session
+		if u.sessionCtx != nil {
+			u.sessionCtx = pluginapi.WithLogger(u.sessionCtx, session.Logger())
+		}
 	}
 	if params.Lang != "" {
 		u.lang = i18n.NormalizeLang(params.Lang)
@@ -119,6 +124,11 @@ func (u *LiveUI) Open(ctx context.Context, params pluginapi.UIOpenParams, sessio
 	if pd := strings.TrimSpace(params.Settings[pluginapi.SettingPluginDataDir]); pd != "" && pd != u.dataDir {
 		u.dataDir = pd
 		u.history = imgproc.NewHistoryStore(pd)
+		u.aiProfileStore = imgproc.NewAIProfileStore(pd)
+		u.promptProfileID = u.aiProfileStore.DefaultProfileID()
+	}
+	if u.history != nil {
+		u.historyItems = u.history.All()
 	}
 	u.sharedToolsDir = params.SharedToolsDir()
 	if u.sharedToolsDir == "" && session != nil {
@@ -147,6 +157,9 @@ func (u *LiveUI) OpenWithFiles(ctx context.Context, params pluginapi.UIOpenParam
 
 	if session != nil {
 		u.lastSession = session
+		if u.sessionCtx != nil {
+			u.sessionCtx = pluginapi.WithLogger(u.sessionCtx, session.Logger())
+		}
 	}
 	if params.Lang != "" {
 		u.lang = i18n.NormalizeLang(params.Lang)
@@ -161,6 +174,9 @@ func (u *LiveUI) OpenWithFiles(ctx context.Context, params pluginapi.UIOpenParam
 		u.history = imgproc.NewHistoryStore(pd)
 		u.aiProfileStore = imgproc.NewAIProfileStore(pd)
 		u.promptProfileID = u.aiProfileStore.DefaultProfileID()
+	}
+	if u.history != nil {
+		u.historyItems = u.history.All()
 	}
 	u.sharedToolsDir = params.SharedToolsDir()
 	if u.sharedToolsDir == "" && session != nil {

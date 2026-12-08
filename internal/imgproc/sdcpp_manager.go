@@ -14,6 +14,9 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/seiortech/mtools-sdk/bindiscover"
+	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
 const (
@@ -72,24 +75,43 @@ func sdcliBinaryName() string {
 	return "sd-cli"
 }
 
-// ResolveSDCLIEngine locates sd-cli in override, shared_tools_dir, or dataDir.
+// ResolveSDCLIEngine locates sd-cli in override, shared_tools_dir, dataDir, or OS PATH/package managers.
 func ResolveSDCLIEngine(sharedToolsDir, dataDir, customSDPath string) string {
-	if customSDPath = strings.TrimSpace(customSDPath); customSDPath != "" && isRegularNonEmptyFile(customSDPath) {
-		return customSDPath
-	}
-	bin := sdcliBinaryName()
-	for _, root := range resolveSearchRoots(sharedToolsDir, dataDir) {
-		for _, cand := range []string{
-			filepath.Join(root, "models", "sdcpp", bin),
-			filepath.Join(root, "sdcpp", bin),
-			filepath.Join(root, bin),
-		} {
-			if isRegularNonEmptyFile(cand) {
-				return cand
-			}
-		}
+	cands := DiscoverSDCLI(context.Background(), sharedToolsDir, dataDir, customSDPath, false)
+	if len(cands) > 0 {
+		return cands[0].Path
 	}
 	return ""
+}
+
+// DiscoverSDCLI discovers sd-cli/sd installations across configured path, shared tools, plugin data, and OS package managers.
+func DiscoverSDCLI(ctx context.Context, sharedToolsDir, dataDir, customSDPath string, probeVersion bool) []bindiscover.Candidate {
+	return DiscoverSDCLIWith(ctx, nil, sharedToolsDir, dataDir, customSDPath, probeVersion)
+}
+
+// DiscoverSDCLIWith runs sd-cli discovery using the supplied Discoverer.
+func DiscoverSDCLIWith(ctx context.Context, d bindiscover.Discoverer, sharedToolsDir, dataDir, customSDPath string, probeVersion bool) []bindiscover.Candidate {
+	if d == nil {
+		d = bindiscover.Default()
+	}
+	var extraDirs []string
+	for _, root := range resolveSearchRoots(sharedToolsDir, dataDir) {
+		extraDirs = append(extraDirs,
+			filepath.Join(root, "models", "sdcpp"),
+			filepath.Join(root, "sdcpp"),
+			filepath.Join(root, "bin"),
+			root,
+		)
+	}
+	return d.Discover(ctx, bindiscover.Spec{
+		Names:          []string{"sd-cli", "sd"},
+		ConfiguredPath: ExpandHomePath(strings.TrimSpace(customSDPath)),
+		SharedToolsDir: strings.TrimSpace(sharedToolsDir),
+		PluginDataDir:  strings.TrimSpace(dataDir),
+		ExtraDirs:      extraDirs,
+		VersionArgs:    []string{"--version"},
+		ProbeVersion:   probeVersion,
+	})
 }
 
 // LocalResolvedFiles holds resolved local weight files for a profile.
@@ -187,9 +209,11 @@ func ResolveLocalPromptModelFiles(sharedToolsDir, dataDir string, p AIModelProfi
 
 // FetchSDCLIEngine downloads and verifies the platform sd-cli binary into <targetDir>/sdcpp/.
 func FetchSDCLIEngine(ctx context.Context, targetDir string, cfg ModelFetcherConfig, progress func(done, total float64, msg string)) (string, error) {
+	log := pluginapi.LoggerFromContext(ctx).With("component", "sdcpp")
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	log.Info("fetching sd-cli engine")
 	spec, err := platformSDCLISpec(cfg.GOOS, cfg.GOARCH)
 	if err != nil {
 		return "", err
@@ -228,7 +252,8 @@ func FetchSDCLIEngine(ctx context.Context, targetDir string, cfg ModelFetcherCon
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrDownloadFailed, err)
+		log.Error("sd-cli download failed", "err", pluginapi.RedactString(err.Error()))
+		return "", fmt.Errorf("%w: %s", ErrDownloadFailed, pluginapi.RedactString(err.Error()))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -318,9 +343,11 @@ func FetchSDCLIEngine(ctx context.Context, targetDir string, cfg ModelFetcherCon
 
 // FetchLocalPromptModel downloads the required model weights for a local preset after checking free disk space.
 func FetchLocalPromptModel(ctx context.Context, targetRoot string, p AIModelProfile, cfg ModelFetcherConfig, progress func(done, total float64, msg string)) error {
+	log := pluginapi.LoggerFromContext(ctx).With("component", "sdcpp")
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	log.Info("fetching local prompt model", "preset", p.LocalPresetID)
 	files, _ := localPresetDownloadFiles(p.LocalPresetID)
 	if len(files) == 0 {
 		return ErrMissingLocalModel
@@ -361,7 +388,8 @@ func FetchLocalPromptModel(ctx context.Context, targetRoot string, p AIModelProf
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			return fmt.Errorf("%w: %v", ErrDownloadFailed, err)
+			log.Error("local prompt model download failed", "file", f.Name, "err", pluginapi.RedactString(err.Error()))
+			return fmt.Errorf("%w: %s", ErrDownloadFailed, pluginapi.RedactString(err.Error()))
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			resp.Body.Close()
@@ -438,7 +466,7 @@ func streamToFileBounded(ctx context.Context, src io.Reader, dst *os.File, conte
 			break
 		}
 		if rerr != nil {
-			return fmt.Errorf("%w: %v", ErrDownloadFailed, rerr)
+			return fmt.Errorf("%w: %s", ErrDownloadFailed, pluginapi.RedactString(rerr.Error()))
 		}
 	}
 	_ = hex.EncodeToString(sha.Sum(nil))

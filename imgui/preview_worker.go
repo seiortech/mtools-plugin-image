@@ -386,7 +386,7 @@ func executePreviewJob(ctx context.Context, snap previewJobSnapshot) previewJobR
 					return out
 				}
 				out.reuseBeforeForAfter = true
-				out.afterSummary = err.Error()
+				out.afterSummary = pluginapi.RedactString(err.Error())
 				return out
 			}
 			comp, cerr := imgproc.CompositeBackgroundWithSpec(ctx, fg, spec)
@@ -395,7 +395,7 @@ func executePreviewJob(ctx context.Context, snap previewJobSnapshot) previewJobR
 					return out
 				}
 				out.reuseBeforeForAfter = true
-				out.afterSummary = cerr.Error()
+				out.afterSummary = pluginapi.RedactString(cerr.Error())
 				return out
 			}
 			afterImg = comp
@@ -406,7 +406,7 @@ func executePreviewJob(ctx context.Context, snap previewJobSnapshot) previewJobR
 					return out
 				}
 				out.reuseBeforeForAfter = true
-				out.afterSummary = cerr.Error()
+				out.afterSummary = pluginapi.RedactString(cerr.Error())
 				return out
 			}
 			afterImg = comp

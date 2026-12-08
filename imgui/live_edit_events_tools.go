@@ -109,6 +109,7 @@ func (u *LiveUI) handleEditToolEventLocked(event pluginapi.UIEvent, it *imgproc.
 	case "btn.inpaint_locate":
 		if event.Value != "" {
 			u.customInpaintModelPath = strings.TrimSpace(event.Value)
+			u.persistPluginSettingLocked("inpaint_model_path", u.customInpaintModelPath, session)
 			u.refreshInpaintAIStatusLocked()
 			return true, true, 15 * time.Millisecond
 		}
@@ -116,6 +117,7 @@ func (u *LiveUI) handleEditToolEventLocked(event pluginapi.UIEvent, it *imgproc.
 	case "btn.inpaint_locate_runtime":
 		if event.Value != "" {
 			u.customRTPath = strings.TrimSpace(event.Value)
+			u.persistPluginSettingLocked("onnx_runtime_path", u.customRTPath, session)
 			u.refreshAIStatusLocked()
 			u.refreshInpaintAIStatusLocked()
 			return true, true, 15 * time.Millisecond

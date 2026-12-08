@@ -175,9 +175,6 @@ func (u *LiveUI) buildBatchSpecLocked() imgproc.BatchSpec {
 
 func (u *LiveUI) runBatchJob(ctx context.Context, spec imgproc.BatchSpec, session *pluginapi.UISession) {
 	defer u.wg.Done()
-	if session != nil {
-		session.Logger().Info("batch job started", "mode", spec.Mode, "files", len(spec.Items), "overwrite", spec.Overwrite)
-	}
 	res, err := imgproc.ProcessBatch(ctx, spec, func(done, total int, msg string) {
 		u.mu.Lock()
 		u.progressDone = done
@@ -221,23 +218,6 @@ func (u *LiveUI) runBatchJob(ctx context.Context, spec imgproc.BatchSpec, sessio
 		}
 	}
 
-	var histErr error
-	if err == nil && u.history != nil {
-		u.mu.Lock()
-		u.historySeq++
-		seq := u.historySeq
-		u.mu.Unlock()
-		histErr = u.history.Add(imgproc.HistoryItem{
-			ID:          fmt.Sprintf("img-%d-%d", time.Now().UnixNano(), seq),
-			Operation:   spec.Mode,
-			Summary:     summaryText,
-			OutputDir:   spec.OutDir,
-			FileCount:   len(spec.Items),
-			SavedBytes:  savedBytes,
-			CompletedAt: time.Now(),
-		})
-	}
-
 	u.mu.Lock()
 	u.running = false
 	u.cancelJob = nil
@@ -247,17 +227,18 @@ func (u *LiveUI) runBatchJob(ctx context.Context, spec imgproc.BatchSpec, sessio
 		assetsDir = session.AssetsDir()
 	}
 	var toRemove []string
+	var histErr error
 
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, job.ErrCanceled) {
 			u.statusMsg = u.t("status.canceled")
 			if session != nil {
-				session.Logger().Info("batch job canceled", "mode", spec.Mode)
+				session.Logger().Info("batch job canceled", "component", "liveui", "mode", spec.Mode)
 			}
 		} else {
 			u.errorMsg = mapImgprocError(u, err)
 			if session != nil {
-				session.Logger().Error("batch job failed", "mode", spec.Mode, "error", pluginapi.RedactString(err.Error()))
+				session.Logger().Error("batch job failed", "component", "liveui", "mode", spec.Mode, "error", pluginapi.RedactString(err.Error()))
 			}
 		}
 	} else {
@@ -266,7 +247,7 @@ func (u *LiveUI) runBatchJob(ctx context.Context, spec imgproc.BatchSpec, sessio
 			u.itemOutcomes = make(map[string]batchOutcome, len(res.Results))
 		}
 		var firstOut string
-		var outputsCount int
+		var outputs []string
 		for _, it := range res.Results {
 			switch {
 			case it.Err != nil:
@@ -280,7 +261,6 @@ func (u *LiveUI) runBatchJob(ctx context.Context, spec imgproc.BatchSpec, sessio
 					OutputPath: it.OutputPath,
 				}
 			default:
-				outputsCount++
 				var itemSaved int64
 				if it.InputBytes > it.OutputBytes && it.OutputBytes > 0 {
 					itemSaved = it.InputBytes - it.OutputBytes
@@ -290,18 +270,57 @@ func (u *LiveUI) runBatchJob(ctx context.Context, spec imgproc.BatchSpec, sessio
 					OutputPath: it.OutputPath,
 					SavedBytes: itemSaved,
 				}
-				if firstOut == "" && it.OutputPath != "" {
-					firstOut = it.OutputPath
+				if it.OutputPath != "" {
+					outputs = append(outputs, it.OutputPath)
+					if firstOut == "" {
+						firstOut = it.OutputPath
+					}
 				}
 			}
 		}
 		if safeOut, ok := pluginapi.SafeShellPath(firstOut); ok {
 			u.lastOutPath = safeOut
+		} else {
+			u.lastOutPath = ""
+		}
+		hist := u.history
+		if hist != nil && len(outputs) > 0 {
+			u.historySeq++
+			seq := u.historySeq
+			histOutDir := spec.OutDir
+			if firstOut != "" {
+				histOutDir = filepath.Dir(firstOut)
+			}
+			title := filepath.Base(firstOut)
+			if len(outputs) > 1 {
+				title = fmt.Sprintf("%s (+%d)", title, len(outputs)-1)
+			}
+			if title == "" || title == "." {
+				title = spec.Mode
+			}
+			var meta map[string]string
+			if savedBytes > 0 {
+				meta = map[string]string{"saved_bytes": fmt.Sprintf("%d", savedBytes)}
+			}
+			histErr = hist.Add(imgproc.HistoryItem{
+				ID:          fmt.Sprintf("img-%d-%d", time.Now().UnixNano(), seq),
+				Operation:   spec.Mode,
+				Title:       title,
+				Summary:     pluginapi.RedactString(summaryText),
+				OutputFile:  firstOut,
+				OutputDir:   histOutDir,
+				Outputs:     outputs,
+				FileCount:   len(outputs),
+				Status:      "done",
+				CompletedAt: time.Now().UTC(),
+				Meta:        meta,
+			})
+			u.historyItems = hist.All()
 		}
 		if session != nil {
-			session.Logger().Info("batch job completed", "mode", spec.Mode, "files", len(spec.Items), "outputs", outputsCount, "failed", res.Failed, "skipped", res.Skipped, "saved_bytes", savedBytes)
+			session.Logger().Info("batch job completed", "component", "liveui", "mode", spec.Mode, "files", len(spec.Items), "outputs", len(outputs), "failed", res.Failed, "skipped", res.Skipped, "saved_bytes", savedBytes)
 			if histErr != nil {
-				session.Logger().Warn("failed to record history item", "error", pluginapi.RedactString(histErr.Error()))
+				session.Logger().Warn("failed to record history item", "component", "liveui", "error", pluginapi.RedactString(histErr.Error()))
 			}
 		}
 		if spec.Overwrite && len(reprobed) > 0 {

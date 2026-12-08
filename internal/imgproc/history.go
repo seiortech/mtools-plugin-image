@@ -4,29 +4,18 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/seiortech/mtools-sdk/job"
 )
 
-// HistoryItem records metadata of a completed Image Utility batch job.
-type HistoryItem struct {
-	ID          string    `json:"id"`
-	Operation   string    `json:"operation"`
-	Summary     string    `json:"summary"`
-	OutputDir   string    `json:"output_dir"`
-	FileCount   int       `json:"file_count"`
-	SavedBytes  int64     `json:"saved_bytes"`
-	CompletedAt time.Time `json:"completed_at"`
-}
+// HistoryItem aliases the canonical SDK job.HistoryEntry schema.
+type HistoryItem = job.HistoryEntry
 
-// GetID implements job.HistoryRecord.
-func (h HistoryItem) GetID() string {
-	return h.ID
-}
+// HistoryRepository abstracts history persistence for tests and LiveUI.
+type HistoryRepository = job.HistoryRepository[job.HistoryEntry]
 
 // HistoryStore persists image processing history to JSON.
-type HistoryStore = job.HistoryStore[HistoryItem]
+type HistoryStore = job.HistoryStore[job.HistoryEntry]
 
 // NewHistoryStore initializes the history store inside the plugin data directory.
 func NewHistoryStore(dataDir string) *HistoryStore {
@@ -34,5 +23,5 @@ func NewHistoryStore(dataDir string) *HistoryStore {
 	if dir == "" {
 		dir = filepath.Join(os.TempDir(), "mtools-plugin-image")
 	}
-	return job.NewHistoryStore[HistoryItem](filepath.Join(dir, "history.json"))
+	return job.NewHistoryStore[job.HistoryEntry](filepath.Join(dir, "history.json"))
 }
