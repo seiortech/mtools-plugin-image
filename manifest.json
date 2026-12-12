@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "com.mtools.image",
   "name": "Image Utility",
-  "version": "1.0.0",
+  "version": "0.0.1",
   "description": "Batch compress, convert (WebP/AVIF/PNG/JPG/SVG), resize, crop, strip EXIF metadata, and remove backgrounds locally.",
   "publisher": {
     "name": "mtools Team"

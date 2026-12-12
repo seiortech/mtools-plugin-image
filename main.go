@@ -548,7 +548,7 @@ func runMain() int {
 	identity := pluginapi.InitializeResult{
 		Protocol: pluginapi.Protocol,
 		PluginID: "com.mtools.image",
-		Version:  "1.0.0",
+		Version:  pluginVersion,
 	}
 	server := &imageServer{dataDir: dataDir}
 	if err := pluginapi.ServeLive(context.Background(), os.Stdin, rpcOut, identity, server, live); err != nil {
@@ -557,6 +557,10 @@ func runMain() int {
 	}
 	return 0
 }
+
+// pluginVersion is the plugin version matching manifest.json; release builds
+// may inject it via -ldflags "-X main.pluginVersion=<X.Y.Z>".
+var pluginVersion = "0.0.1"
 
 func main() {
 	os.Exit(runMain())

@@ -24,6 +24,23 @@ import (
 	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
+func TestVersionMatchesManifest(t *testing.T) {
+	mData, err := os.ReadFile("manifest.json")
+	if err != nil {
+		t.Fatalf("read manifest.json: %v", err)
+	}
+	var m pluginapi.Manifest
+	if err := json.Unmarshal(mData, &m); err != nil {
+		t.Fatalf("unmarshal manifest: %v", err)
+	}
+	if _, err := pluginapi.CompareVersions(m.Version, m.Version); err != nil {
+		t.Fatalf("manifest version %q invalid: %v", m.Version, err)
+	}
+	if m.Version != pluginVersion {
+		t.Fatalf("pluginVersion = %q, want manifest.json version %q", pluginVersion, m.Version)
+	}
+}
+
 func writeSamplePNG(t *testing.T, dir, name string) string {
 	t.Helper()
 	img := image.NewNRGBA(image.Rect(0, 0, 48, 48))
@@ -227,7 +244,7 @@ func TestServeLiveRoundtripAndTabs(t *testing.T) {
 	identity := pluginapi.InitializeResult{
 		Protocol: pluginapi.Protocol,
 		PluginID: "com.mtools.image",
-		Version:  "1.0.0",
+		Version:  pluginVersion,
 	}
 
 	inR, inW := io.Pipe()
@@ -291,7 +308,7 @@ func TestServeLiveRoundtripAndTabs(t *testing.T) {
 	send(1, "initialize", pluginapi.InitializeParams{
 		Protocol: pluginapi.Protocol,
 		PluginID: "com.mtools.image",
-		Version:  "1.0.0",
+		Version:  pluginVersion,
 	})
 	initResp := readTreeOrResp()
 	if initResp.Error != nil {
